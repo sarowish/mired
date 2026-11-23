@@ -1,0 +1,12 @@
+# xmake
+/.xmake/
+/build/
+
+# Nix and direnv
+/.direnv/
+/result
+/result-*
+
+# Editor and language-server caches
+/.cache/
+/compile_commands.json
