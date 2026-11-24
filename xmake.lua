@@ -75,6 +75,29 @@ elseif is_mode("release") then
     add_ldflags("-fhardened")
 end
 
+-- Dependencies come from the system (the Nix dev shell or the distribution)
+-- through pkg-config; xmake never downloads them.
+add_requires("pkgconfig::gtest_main", { system = true })
+
+-- Every module of mired; the executable and the tests link against it.
+target("mired-lib", function()
+    set_kind("static")
+    set_basename("mired")
+    add_files("src/*.cppm", { public = true })
+    add_files("src/**.cpp|**.test.cpp")
+end)
+
+-- Unit tests live next to their module as `src/<name>.test.cpp`.
+target("mired-test", function()
+    set_kind("binary")
+    set_default(false)
+    add_deps("mired-lib")
+    add_files("src/**.test.cpp")
+    add_packages("pkgconfig::gtest_main")
+    -- A test that never finishes fails the run instead of stalling it.
+    add_tests("default", { run_timeout = 60000 })
+end)
+
 -- Formats every file: C++ with clang-format, Lua with StyLua, Nix with
 -- nixfmt. Use this instead of running clang-format directly: the C++ output
 -- gets three fix-ups that clang-format 23 can't do itself.

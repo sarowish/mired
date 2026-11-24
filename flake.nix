@@ -52,6 +52,10 @@
 
               gdb
             ];
+
+            buildInputs = with pkgs; [
+              gtest
+            ];
           };
         }
       );
