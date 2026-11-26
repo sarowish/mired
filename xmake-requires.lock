@@ -1,0 +1,13 @@
+{
+    __meta__ = {
+        version = "1.0"
+    },
+    ["linux|x86_64"] = {
+        ["beman-execution 2026.11.23#f56260b5"] = {
+            version = "2026.11.23"
+        },
+        ["pkgconfig::gtest_main#fd44226e"] = {
+            version = "latest"
+        }
+    }
+}

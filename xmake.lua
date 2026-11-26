@@ -76,8 +76,40 @@ elseif is_mode("release") then
 end
 
 -- Dependencies come from the system (the Nix dev shell or the distribution)
--- through pkg-config; xmake never downloads them.
+-- through pkg-config, except beman.execution: no distribution packages it,
+-- so xmake fetches it at a pinned commit. Its modules are compiled as part
+-- of our targets, with our flags. xmake-requires.lock records what was
+-- resolved.
 add_requires("pkgconfig::gtest_main", { system = true })
+
+set_policy("package.requires_lock", true)
+
+-- C++26 std::execution (P2300) and its task (P3552), until libstdc++ has
+-- them.
+package("beman-execution", function()
+    set_kind("library", { moduleonly = true })
+    set_homepage("https://github.com/bemanproject/execution")
+    set_license("Apache-2.0 WITH LLVM-exception")
+    add_urls("https://github.com/bemanproject/execution.git")
+    add_versions("2026.11.23", "29d5e13492ac3d7a3a8e39976e227cc264da4bdd")
+    on_install(function(package)
+        io.writefile(
+            "xmake.lua",
+            [[
+                target("beman.execution")
+                    set_kind("moduleonly")
+                    set_languages("c++26")
+                    add_headerfiles("include/(beman/**.hpp)")
+                    add_includedirs("include")
+                    add_defines("BEMAN_HAS_MODULES", "BEMAN_HAS_IMPORT_STD", {public = true})
+                    add_files("src/beman/execution/*.cppm|split.cppm", {public = true})
+            ]]
+        )
+        import("package.tools.xmake").install(package)
+        package:add("defines", "BEMAN_HAS_MODULES", "BEMAN_HAS_IMPORT_STD")
+    end)
+end)
+add_requires("beman-execution 2026.11.23")
 
 -- Every module of mired; the executable and the tests link against it.
 target("mired-lib", function()
@@ -87,6 +119,7 @@ target("mired-lib", function()
     add_files("src/**.cpp|**.test.cpp")
     -- Lets `#embed` find third-party data: `#embed "cie/…"`.
     add_cxxflags("--embed-dir=$(projectdir)/third_party", { force = true })
+    add_packages("beman-execution", { public = true })
 end)
 
 -- Unit tests live next to their module as `src/<name>.test.cpp`.
