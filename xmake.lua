@@ -76,9 +76,19 @@ elseif is_mode("release") then
 end
 
 -- Formats every file: C++ with clang-format, Lua with StyLua, Nix with
--- nixfmt. clang-format 23 doesn't know C++26 annotations and writes
--- `struct [[=x]] S` as `struct[[= x]] S`, so the C++ output is fixed up
--- afterwards. Use this instead of running clang-format directly.
+-- nixfmt. Use this instead of running clang-format directly: the C++ output
+-- gets three fix-ups that clang-format 23 can't do itself.
+--
+-- 1. clang-format wraps a signature at its trailing `->` when only the
+--    return type overflows. Our layout breaks the parameters instead, one
+--    per line like any other wrapped list, keeping `) -> T {` together;
+--    such signatures are formatted again with the parameter break forced.
+-- 2. clang-format doesn't know C++26 annotations and writes
+--    `struct [[=x]] S` as `struct[[= x]] S`.
+-- 3. An annotated class's name goes on the line after its annotation, at
+--    the same indent, so the annotation reads as a heading:
+--        struct [[=err::display("writing {path} failed")]]
+--        WriteFailed {
 task("fmt", function()
     set_category("plugin")
     set_menu({
@@ -90,18 +100,85 @@ task("fmt", function()
     })
     on_run(function()
         import("core.base.option")
+        import("core.base.semver")
 
         local projectdir = os.projectdir()
         local check = option.get("check")
+
+        -- .clang-format uses options that are new in clang-format 23.
+        local version = os.iorunv("clang-format", { "--version" }):match("version (%d+%.%d+%.%d+)")
+        if not version or semver.compare(version, "23.0.0") < 0 then
+            raise(
+                "`xmake fmt` needs clang-format 23 or later, found %s",
+                version or "an unknown version"
+            )
+        end
+
+        local function break_wrapped_signatures(file, formatted)
+            local ranges = {}
+            local previous
+            local number = 0
+            for line in formatted:gmatch("([^\n]*)\n") do
+                number = number + 1
+                if previous and previous:find("%)$") and line:find("^%s*%-> ") then
+                    table.insert(ranges, string.format("--lines=%d:%d", number - 1, number))
+                end
+                previous = line
+            end
+            if #ranges == 0 then
+                return formatted
+            end
+
+            local input = os.tmpfile()
+            io.writefile(input, formatted)
+            local argv = {
+                "--assume-filename=" .. file,
+                "--style={BasedOnStyle: InheritParentConfig, "
+                    .. "BreakFunctionDefinitionParameters: true, "
+                    .. "BreakFunctionDeclarationParameters: true}",
+            }
+            local output = os.iorunv("clang-format", table.join(argv, ranges), { stdin = input })
+            os.rm(input)
+            return output
+        end
+
+        local class_keys = { struct = true, class = true, union = true }
+
+        local function split_annotated_heads(formatted)
+            local lines = {}
+            -- The indent of a head whose name clang-format wrapped onto the
+            -- next line.
+            local wrapped_indent
+            for line in formatted:gmatch("([^\n]*)\n") do
+                local indent, key, annotation, rest =
+                    line:match("^(%s*)(%a+) (%[%[=.-%]%]) ([%a_].*)$")
+                if wrapped_indent then
+                    table.insert(lines, wrapped_indent .. line:match("^%s*(.*)$"))
+                    wrapped_indent = nil
+                elseif indent and class_keys[key] then
+                    table.insert(lines, indent .. key .. " " .. annotation)
+                    table.insert(lines, indent .. rest)
+                else
+                    local head_indent, head_key = line:match("^(%s*)(%a+) %[%[=.*%]%]$")
+                    if head_indent and class_keys[head_key] then
+                        wrapped_indent = head_indent
+                    end
+                    table.insert(lines, line)
+                end
+            end
+            return table.concat(lines, "\n") .. "\n"
+        end
 
         local unformatted = {}
         for _, pattern in ipairs({ "src/**.cppm", "src/**.cpp", "tests/**.cppm", "tests/**.cpp" }) do
             for _, file in ipairs(os.files(path.join(projectdir, pattern))) do
                 local formatted = os.iorunv("clang-format", { file })
+                formatted = break_wrapped_signatures(file, formatted)
                 for _, key in ipairs({ "struct", "class", "union" }) do
                     formatted = formatted:gsub("%f[%w_]" .. key .. "%[%[", key .. " [[")
                 end
                 formatted = formatted:gsub("%[%[= ", "[[=")
+                formatted = split_annotated_heads(formatted)
 
                 if formatted ~= io.readfile(file) then
                     if check then

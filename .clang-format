@@ -1,7 +1,47 @@
+# Needs clang-format 23 or later. Format with `xmake fmt`, which also applies
+# the fix-ups described in xmake.lua.
 BasedOnStyle: LLVM
 Standard: Latest
 IndentWidth: 4
 ColumnLimit: 100
 AccessModifierOffset: -4
 PointerAlignment: Left
+QualifierAlignment: Left
+
 AllowShortFunctionsOnASingleLine: Empty
+AllowShortLambdasOnASingleLine: Inline
+BreakTemplateDeclarations: Yes
+WrapNamespaceBodyWithEmptyLines: Always
+
+# Lists that don't fit go one item per line, indented one level, with the
+# closing bracket on its own line, as rustfmt lays them out.
+AlignAfterOpenBracket: false
+BreakAfterOpenBracketFunction: true
+BreakBeforeCloseBracketFunction: true
+AllowAllArgumentsOnNextLine: false
+AllowAllParametersOfDeclarationOnNextLine: false
+PackArguments:
+  BinPack: OnePerLine
+PackParameters:
+  BinPack: OnePerLine
+# Keeps a wrapped initializer list apart from the constructor body.
+ConstructorInitializerIndentWidth: 8
+# Also as rustfmt does: a wrapped condition puts its operators first on each
+# line and its brace on a line of its own.
+BreakBeforeBinaryOperators: NonAssignment
+BreakBeforeBraces: Custom
+BraceWrapping:
+  AfterControlStatement: MultiLine
+
+InsertBraces: true
+InsertNewlineAtEOF: true
+RemoveSemicolon: true
+EnumTrailingComma: Insert
+# 25'000 and 0xFFFF'FFFF, but 6500 and 0xFFFF.
+IntegerLiteralSeparator:
+  Decimal: 3
+  DecimalMinDigits: 5
+  Hex: 4
+  HexMinDigits: 8
+  Binary: 4
+  BinaryMinDigits: 8
