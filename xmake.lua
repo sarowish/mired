@@ -85,6 +85,8 @@ target("mired-lib", function()
     set_basename("mired")
     add_files("src/*.cppm", { public = true })
     add_files("src/**.cpp|**.test.cpp")
+    -- Lets `#embed` find third-party data: `#embed "cie/…"`.
+    add_cxxflags("--embed-dir=$(projectdir)/third_party", { force = true })
 end)
 
 -- Unit tests live next to their module as `src/<name>.test.cpp`.

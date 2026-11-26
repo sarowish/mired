@@ -1,0 +1,339 @@
+// Colour temperatures to gamma ramps.
+//
+// chromaticity() gives the colour of a temperature: a black body's (the
+// Planckian locus) up to 4000 K, CIE daylight's (the daylight locus) from
+// 5000 K, and in between a mix of the two weighted by temperature, as
+// CIE 224:2017 builds its reference illuminants. white_point() expresses it
+// relative to the display's white, which is 6500 K, so 6500 K changes
+// nothing. ramp() turns a white point into gamma ramps for DisplayModel.
+export module mired.color;
+
+import std;
+import mired.err;
+
+export namespace mired::color {
+
+struct [[=err::display("colour temperature {kelvin} K is outside {min_kelvin} to {max_kelvin} K")]]
+TemperatureOutOfRange {
+    std::uint32_t kelvin;
+    std::uint32_t min_kelvin;
+    std::uint32_t max_kelvin;
+};
+
+} // namespace mired::color
+
+namespace mired::color {
+
+// Not constexpr, so calling it while constructing a Temperature at compile
+// time makes the construction fail, naming the problem.
+[[noreturn]] inline auto temperature_out_of_range() -> void {
+    std::abort();
+}
+
+// The same, for a CIE table row that doesn't hold the expected wavelength.
+[[noreturn]] inline auto observer_table_is_malformed() -> void {
+    std::abort();
+}
+
+} // namespace mired::color
+
+export namespace mired::color {
+
+// A colour temperature mired supports, in whole kelvins.
+class Temperature {
+public:
+    static constexpr std::uint32_t min_kelvin = 1000;
+    static constexpr std::uint32_t max_kelvin = 25'000;
+    // The display's own white: this temperature leaves colours unchanged.
+    static constexpr std::uint32_t identity_kelvin = 6500;
+
+    // For temperatures known at compile time: `Temperature(3400)`.
+    consteval explicit Temperature(std::uint32_t kelvin) : kelvin_(kelvin) {
+        if (kelvin < min_kelvin || kelvin > max_kelvin) {
+            temperature_out_of_range();
+        }
+    }
+
+    static auto from_kelvin(std::uint32_t kelvin) -> err::Result<Temperature> {
+        if (kelvin < min_kelvin || kelvin > max_kelvin) {
+            return err::fail(
+                TemperatureOutOfRange{
+                    .kelvin = kelvin,
+                    .min_kelvin = min_kelvin,
+                    .max_kelvin = max_kelvin,
+                }
+            );
+        }
+        return Temperature(Unchecked{}, kelvin);
+    }
+
+    constexpr auto kelvin() const -> std::uint32_t {
+        return kelvin_;
+    }
+
+    constexpr auto operator==(const Temperature&) const -> bool = default;
+
+private:
+    struct Unchecked {};
+
+    constexpr Temperature(Unchecked, std::uint32_t kelvin) : kelvin_(kelvin) {}
+
+    std::uint32_t kelvin_;
+};
+
+// CIE 1931 chromaticity coordinates.
+struct Xy {
+    double x;
+    double y;
+};
+
+// Linear-light amounts of the display's red, green and blue primaries.
+struct Rgb {
+    double red;
+    double green;
+    double blue;
+
+    constexpr auto operator==(const Rgb&) const -> bool = default;
+};
+
+// The display ramps are computed for: sRGB (ITU-R BT.709) primaries and a
+// pure 2.2 power-law transfer function. Monitors that differ come out
+// slightly off, which no gamma ramp can correct without knowing them.
+struct DisplayModel {
+    // CIE XYZ to linear RGB for sRGB primaries (IEC 61966-2-1:1999).
+    static constexpr std::array<std::array<double, 3>, 3> from_xyz{{
+        {3.2406, -1.5372, -0.4986},
+        {-0.9689, 1.8758, 0.0415},
+        {0.0557, -0.2040, 1.0570},
+    }};
+    // Encoded value = linear value ^ (1 / gamma).
+    static constexpr double gamma = 2.2;
+};
+
+} // namespace mired::color
+
+namespace mired::color {
+
+// One row of CIE's colour-matching-function table.
+struct Observer {
+    double x;
+    double y;
+    double z;
+};
+
+// CIE's table of the CIE 1931 2° observer (third_party/cie/NOTICE has its
+// source and licence). One row per nanometre from 360 to 830 nm:
+// wavelength, x̄, ȳ, z̄.
+//
+// Found through `--embed-dir=third_party`. Quoted rather than in `<…>`,
+// which clang-format 23 doesn't know in #embed and spaces apart. xmake 3.1
+// doesn't rebuild this module when the file changes; the data is fixed, but
+// rebuild with `xmake -r` after editing it.
+constexpr char observer_csv[] = {
+#embed "cie/CIE_xyz_1931_2deg.csv"
+};
+
+constexpr std::size_t first_wavelength = 360;
+constexpr std::size_t observer_rows = 471;
+
+// A decimal from the table, exactly: values have at most 14 digits (below
+// 2^53) and 13 decimals (10^13 is exact), so one correctly rounded division
+// gives the correctly rounded double.
+consteval auto parse_decimal(std::string_view text) -> double {
+    if (text.empty() || text.size() > 16) {
+        observer_table_is_malformed();
+    }
+    std::uint64_t digits = 0;
+    int decimals = 0;
+    bool fraction = false;
+    for (const char c : text) {
+        if (c == '.' && !fraction) {
+            fraction = true;
+        } else if ('0' <= c && c <= '9') {
+            digits = digits * 10 + static_cast<std::uint64_t>(c - '0');
+            decimals += fraction ? 1 : 0;
+        } else {
+            observer_table_is_malformed();
+        }
+    }
+    double scale = 1;
+    for (int i = 0; i < decimals; ++i) {
+        scale *= 10;
+    }
+    return static_cast<double>(digits) / scale;
+}
+
+consteval auto parse_observer() -> std::array<Observer, observer_rows> {
+    std::array<Observer, observer_rows> rows{};
+    std::string_view text(observer_csv, std::size(observer_csv));
+    for (std::size_t row = 0; row < observer_rows; ++row) {
+        const auto end = text.find('\n');
+        auto line = text.substr(0, end);
+        text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
+        // CIE's file ends its lines with CR LF.
+        if (line.ends_with('\r')) {
+            line.remove_suffix(1);
+        }
+
+        std::array<double, 4> fields{};
+        for (auto& field : fields) {
+            const auto comma = line.find(',');
+            field = parse_decimal(line.substr(0, comma));
+            line.remove_prefix(comma == std::string_view::npos ? line.size() : comma + 1);
+        }
+        if (fields[0] != static_cast<double>(first_wavelength + row)) {
+            observer_table_is_malformed();
+        }
+        rows[row] = {.x = fields[1], .y = fields[2], .z = fields[3]};
+    }
+    if (!text.empty()) {
+        observer_table_is_malformed();
+    }
+    return rows;
+}
+
+constexpr auto observer = parse_observer();
+
+// CIE XYZ, scaled so Y = 1.
+struct Xyz {
+    double x;
+    double y;
+    double z;
+};
+
+constexpr auto to_xyz(Xy c) -> Xyz {
+    return {.x = c.x / c.y, .y = 1, .z = (1 - c.x - c.y) / c.y};
+}
+
+constexpr auto to_xy(Xyz c) -> Xy {
+    const auto sum = c.x + c.y + c.z;
+    return {.x = c.x / sum, .y = c.y / sum};
+}
+
+// A black body at `kelvin`: Planck's law weighted by the observer, summed
+// at its 1 nm steps. c2 is the second radiation constant CIE 015:2018 uses
+// for Planckian radiators.
+constexpr auto planckian(double kelvin) -> Xyz {
+    constexpr double c2 = 1.4388e-2;
+    Xyz sum{.x = 0, .y = 0, .z = 0};
+    for (std::size_t row = 0; row < observer_rows; ++row) {
+        const double metres = static_cast<double>(first_wavelength + row) * 1e-9;
+        const double radiance = 1
+                                / ((metres * metres * metres * metres * metres)
+                                    * (std::exp(c2 / (metres * kelvin)) - 1));
+        sum.x += radiance * observer[row].x;
+        sum.y += radiance * observer[row].y;
+        sum.z += radiance * observer[row].z;
+    }
+    return {.x = sum.x / sum.y, .y = 1, .z = sum.z / sum.y};
+}
+
+// CIE daylight at `kelvin` (CIE 015:2018, equations 4.7 and 4.8), defined
+// from 4000 to 25000 K.
+constexpr auto daylight(double kelvin) -> Xyz {
+    const double t = kelvin;
+    const double x = t <= 7000
+                         ? -4.6070e9 / (t * t * t) + 2.9678e6 / (t * t) + 0.09911e3 / t + 0.244063
+                         : -2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040;
+    return to_xyz({.x = x, .y = -3.000 * x * x + 2.870 * x - 0.275});
+}
+
+constexpr auto linear_rgb(Xyz c) -> Rgb {
+    const auto& m = DisplayModel::from_xyz;
+    return {
+        .red = m[0][0] * c.x + m[0][1] * c.y + m[0][2] * c.z,
+        .green = m[1][0] * c.x + m[1][1] * c.y + m[1][2] * c.z,
+        .blue = m[2][0] * c.x + m[2][1] * c.y + m[2][2] * c.z,
+    };
+}
+
+} // namespace mired::color
+
+export namespace mired::color {
+
+// The colour of `temperature`. Between 4000 and 5000 K, the black body and
+// daylight are mixed at equal luminance, daylight's share growing linearly
+// with temperature (CIE 224:2017).
+constexpr auto chromaticity(Temperature temperature) -> Xy {
+    constexpr double planckian_below = 4000;
+    constexpr double daylight_above = 5000;
+    const auto kelvin = static_cast<double>(temperature.kelvin());
+    if (kelvin <= planckian_below) {
+        return to_xy(planckian(kelvin));
+    }
+    if (kelvin >= daylight_above) {
+        return to_xy(daylight(kelvin));
+    }
+    const double share = (kelvin - planckian_below) / (daylight_above - planckian_below);
+    const auto black_body = planckian(kelvin);
+    const auto day = daylight(kelvin);
+    return to_xy(
+        {
+            .x = (1 - share) * black_body.x + share * day.x,
+            .y = 1,
+            .z = (1 - share) * black_body.z + share * day.z,
+        }
+    );
+}
+
+// How much of each primary shows `temperature`'s colour on the display: each
+// channel relative to the display's white (6500 K gives exactly {1, 1, 1}),
+// then scaled so the largest is 1. Colours outside the display's gamut lose
+// their negative amounts.
+constexpr auto white_point(Temperature temperature) -> Rgb {
+    constexpr auto white =
+        linear_rgb(to_xyz(chromaticity(Temperature(Temperature::identity_kelvin))));
+    const auto rgb = linear_rgb(to_xyz(chromaticity(temperature)));
+    const Rgb relative{
+        .red = rgb.red / white.red,
+        .green = rgb.green / white.green,
+        .blue = rgb.blue / white.blue,
+    };
+    const auto largest = std::max({relative.red, relative.green, relative.blue});
+    return {
+        .red = std::max(relative.red / largest, 0.0),
+        .green = std::max(relative.green / largest, 0.0),
+        .blue = std::max(relative.blue / largest, 0.0),
+    };
+}
+
+class Ramp;
+
+// The ramp that shows `white` as the display's white on an output with
+// `size` entries per channel. Each channel is a straight line through the
+// encoded white point: DisplayModel's power law makes scaling linear light
+// by `white` the same as scaling encoded values by `white ^ (1 / gamma)`.
+// A single entry is the encoded white point itself.
+auto ramp(Rgb white, std::size_t size) -> Ramp pre(size >= 1);
+
+// Gamma ramps for one output: `size` 16-bit entries per channel, red then
+// green then blue, as wlr-gamma-control-unstable-v1 takes them.
+class Ramp {
+public:
+    auto size() const -> std::size_t {
+        return size_;
+    }
+    auto red() const -> std::span<const std::uint16_t> {
+        return std::span(values_).first(size_);
+    }
+    auto green() const -> std::span<const std::uint16_t> {
+        return std::span(values_).subspan(size_, size_);
+    }
+    auto blue() const -> std::span<const std::uint16_t> {
+        return std::span(values_).last(size_);
+    }
+    // All three channels as uploaded, in host byte order.
+    auto bytes() const -> std::span<const std::byte> {
+        return std::as_bytes(std::span(values_));
+    }
+
+private:
+    friend auto ramp(Rgb white, std::size_t size) -> Ramp;
+
+    explicit Ramp(std::size_t size) : values_(3 * size), size_(size) {}
+
+    std::vector<std::uint16_t> values_;
+    std::size_t size_;
+};
+
+} // namespace mired::color
