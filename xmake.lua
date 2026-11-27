@@ -81,6 +81,8 @@ end
 -- of our targets, with our flags. xmake-requires.lock records what was
 -- resolved.
 add_requires("pkgconfig::gtest_main", { system = true })
+add_requires("pkgconfig::wayland-client", { system = true })
+add_requires("pkgconfig::wayland-server", { system = true })
 
 set_policy("package.requires_lock", true)
 
@@ -111,15 +113,51 @@ package("beman-execution", function()
 end)
 add_requires("beman-execution 2026.11.23")
 
+-- Code for Wayland protocols, from their XML with wayland-scanner: client
+-- and server headers (`<name>-client-protocol.h`, `<name>-server-protocol.h`)
+-- and C code compiled into the target.
+-- xmake 3.1 has no rule for this. It runs while the target is configured,
+-- because module dependency scanning, which comes before any build step,
+-- already needs the header.
+rule("wayland-protocol", function()
+    set_extensions(".xml")
+    on_config(function(target)
+        local dir = path.join(target:autogendir(), "wayland")
+        -- The generated code uses C casts; as system headers, our warnings
+        -- skip it.
+        target:add("sysincludedirs", dir, { public = true })
+        local batch = target:sourcebatches()["wayland-protocol"]
+        for _, xml in ipairs(batch and batch.sourcefiles or {}) do
+            local name = path.basename(xml)
+            local code = path.join(dir, name .. "-protocol.c")
+            local outputs = {
+                { "client-header", path.join(dir, name .. "-client-protocol.h") },
+                -- For the tests' fake compositor.
+                { "server-header", path.join(dir, name .. "-server-protocol.h") },
+                { "private-code", code },
+            }
+            for _, output in ipairs(outputs) do
+                if not os.isfile(output[2]) or os.mtime(output[2]) < os.mtime(xml) then
+                    os.mkdir(dir)
+                    os.vrunv("wayland-scanner", { output[1], xml, output[2] })
+                end
+            end
+            target:add("files", code)
+        end
+    end)
+end)
+
 -- Every module of mired; the executable and the tests link against it.
 target("mired-lib", function()
     set_kind("static")
     set_basename("mired")
+    add_rules("wayland-protocol")
     add_files("src/*.cppm", { public = true })
     add_files("src/**.cpp|**.test.cpp")
+    add_files("third_party/wlr-protocols/*.xml")
     -- Lets `#embed` find third-party data: `#embed "cie/…"`.
     add_cxxflags("--embed-dir=$(projectdir)/third_party", { force = true })
-    add_packages("beman-execution", { public = true })
+    add_packages("beman-execution", "pkgconfig::wayland-client", { public = true })
 end)
 
 -- Unit tests live next to their module as `src/<name>.test.cpp`.
@@ -128,7 +166,9 @@ target("mired-test", function()
     set_default(false)
     add_deps("mired-lib")
     add_files("src/**.test.cpp")
-    add_packages("pkgconfig::gtest_main")
+    -- Test helpers, such as the fake compositor.
+    add_files("tests/*.cppm", "tests/*.cpp")
+    add_packages("pkgconfig::gtest_main", "pkgconfig::wayland-server")
     -- A test that never finishes fails the run instead of stalling it.
     add_tests("default", { run_timeout = 60000 })
 end)

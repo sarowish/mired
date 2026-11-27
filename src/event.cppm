@@ -34,6 +34,12 @@ namespace ex = beman::execution;
 
 } // namespace mired
 
+export namespace mired::event {
+
+class BeforeWait;
+
+} // namespace mired::event
+
 namespace mired::event {
 
 class Waiter;
@@ -70,6 +76,9 @@ public:
     // Stops reporting `fd`, which is still the file it was when watched.
     auto unwatch(int fd) noexcept -> void;
 
+    auto add(BeforeWait* hook) noexcept -> void;
+    auto remove(BeforeWait* hook) noexcept -> void;
+
     // Completes queued operations and waits for events until `done` is set.
     auto run_until(const bool& done) -> void;
 
@@ -79,6 +88,8 @@ private:
     Operation* last_ = nullptr;
     // How many fds epoll reports.
     int watched_ = 0;
+    // A list linked through the hooks themselves.
+    BeforeWait* hooks_ = nullptr;
 };
 
 } // namespace mired::event
@@ -170,10 +181,32 @@ private:
     friend struct RunEnvironment;
     template <typename Receiver>
     friend struct WaitOperation;
+    friend class BeforeWait;
 
     explicit Scheduler(State* state) : state_(state) {}
 
     State* state_;
+};
+
+// Calls `run(context)` each time the loop has run everything ready and is
+// about to wait for events, for as long as it exists. Work that `run` starts
+// runs before the loop waits. The Wayland connection sends its queued
+// requests this way, so whatever code made them needn't.
+class BeforeWait {
+public:
+    BeforeWait(Scheduler scheduler, void* context, void (*run)(void* context) noexcept);
+    ~BeforeWait();
+    BeforeWait(const BeforeWait&) = delete;
+    auto operator=(const BeforeWait&) -> BeforeWait& = delete;
+
+private:
+    friend class State;
+
+    State* state_;
+    void* context_;
+    void (*run_)(void* context) noexcept;
+    BeforeWait* previous_ = nullptr;
+    BeforeWait* next_ = nullptr;
 };
 
 // What a Task's environment holds: the loop it runs on, and err::Error as

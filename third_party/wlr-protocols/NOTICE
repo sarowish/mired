@@ -1,0 +1,12 @@
+wlr-gamma-control-unstable-v1.xml
+
+  The wlr-gamma-control-unstable-v1 Wayland protocol, from wlroots'
+  wlr-protocols repository.
+
+Taken from
+https://gitlab.freedesktop.org/wlroots/wlr-protocols/-/blob/29d4a59df8cbbc719fea9fe84689a45569410a86/unstable/wlr-gamma-control-unstable-v1.xml
+and kept unmodified (SHA-256
+4065cbc291a80348b7ef311168fbfb5cf245efe977a6dc32211291ef1a9529a1).
+
+Its copyright notice and licence, a permissive HPND-style licence, are in
+the file's <copyright> element.

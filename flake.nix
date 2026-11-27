@@ -44,6 +44,7 @@
             nativeBuildInputs = with pkgs; [
               xmake
               pkg-config
+              wayland-scanner
               git
 
               clang-format # the let binding above, not pkgs.clang-format
@@ -55,6 +56,7 @@
 
             buildInputs = with pkgs; [
               gtest
+              wayland
             ];
           };
         }

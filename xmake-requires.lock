@@ -8,6 +8,12 @@
         },
         ["pkgconfig::gtest_main#fd44226e"] = {
             version = "latest"
+        },
+        ["pkgconfig::wayland-client#fd44226e"] = {
+            version = "latest"
+        },
+        ["pkgconfig::wayland-server#fd44226e"] = {
+            version = "latest"
         }
     }
 }

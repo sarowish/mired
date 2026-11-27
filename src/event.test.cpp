@@ -299,4 +299,60 @@ TEST(Signals, DestroyingDiscardsSignalsLeftUnread) {
     sigaction(SIGUSR1, &previous, nullptr);
 }
 
+TEST(BeforeWait, RunsBeforeTheLoopWaits) {
+    auto loop = make_loop();
+    const Pipe pipe;
+    struct Writer {
+        const Pipe* pipe;
+        int runs = 0;
+    } writer{.pipe = &pipe};
+    // Nothing else writes to the pipe, so without the hook the wait would
+    // never end.
+    const event::BeforeWait hook(loop.scheduler(), &writer, [](void* context) noexcept {
+        auto& self = *static_cast<Writer*>(context);
+        ++self.runs;
+        EXPECT_TRUE(self.pipe->write_byte());
+    });
+    const auto outcome = loop.run(event::wait(pipe.read_end, event::readable));
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_EQ(*outcome, std::optional(event::readable));
+    EXPECT_EQ(writer.runs, 1);
+}
+
+TEST(BeforeWait, WorkAHookStartsRunsBeforeTheLoopWaits) {
+    auto loop = make_loop();
+    const Pipe pipe;
+    ex::inplace_stop_source stop;
+    // Stopping the wait queues its completion; were the loop to wait for
+    // events anyway, it would wait forever.
+    const event::BeforeWait hook(loop.scheduler(), &stop, [](void* context) noexcept {
+        static_cast<ex::inplace_stop_source*>(context)->request_stop();
+    });
+    const auto outcome = loop.run(
+        ex::write_env(
+            event::wait(pipe.read_end, event::readable),
+            ex::prop(ex::get_stop_token, stop.get_token())
+        )
+    );
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_EQ(*outcome, std::nullopt);
+}
+
+TEST(BeforeWait, StopsRunningOnceDestroyed) {
+    auto loop = make_loop();
+    const Pipe pipe;
+    int runs = 0;
+    const auto count = [](void* context) noexcept {
+        ++*static_cast<int*>(context);
+    };
+    const event::BeforeWait kept(loop.scheduler(), &runs, count);
+    {
+        int dropped_runs = 0;
+        const event::BeforeWait dropped(loop.scheduler(), &dropped_runs, count);
+    }
+    const auto outcome = loop.run(event::wait(pipe.read_end, event::readable, event::Deadline{}));
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_EQ(runs, 1);
+}
+
 } // namespace

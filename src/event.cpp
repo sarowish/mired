@@ -105,6 +105,25 @@ auto State::unwatch(int fd) noexcept -> void {
     --watched_;
 }
 
+auto State::add(BeforeWait* hook) noexcept -> void {
+    hook->next_ = hooks_;
+    if (hooks_ != nullptr) {
+        hooks_->previous_ = hook;
+    }
+    hooks_ = hook;
+}
+
+auto State::remove(BeforeWait* hook) noexcept -> void {
+    if (hook->previous_ != nullptr) {
+        hook->previous_->next_ = hook->next_;
+    } else {
+        hooks_ = hook->next_;
+    }
+    if (hook->next_ != nullptr) {
+        hook->next_->previous_ = hook->previous_;
+    }
+}
+
 auto State::run_until(const bool& done) -> void {
     std::array<epoll_event, 16> ready{};
     while (!done) {
@@ -116,6 +135,17 @@ auto State::run_until(const bool& done) -> void {
                 last_ = nullptr;
             }
             operation->complete(operation);
+            continue;
+        }
+
+        // About to wait. A hook may queue work, which comes first.
+        for (auto* hook = hooks_; hook != nullptr;) {
+            // Read first: a hook may remove itself.
+            auto* next = hook->next_;
+            hook->run_(hook->context_);
+            hook = next;
+        }
+        if (first_ != nullptr) {
             continue;
         }
 
@@ -238,6 +268,15 @@ auto Waiter::queue() noexcept -> void {
         queued_ = true;
         state_->enqueue(this);
     }
+}
+
+BeforeWait::BeforeWait(Scheduler scheduler, void* context, void (*run)(void* context) noexcept)
+        : state_(scheduler.state_), context_(context), run_(run) {
+    state_->add(this);
+}
+
+BeforeWait::~BeforeWait() {
+    state_->remove(this);
 }
 
 auto RunEnvironment::query(ex::get_scheduler_t) const noexcept -> Scheduler {
