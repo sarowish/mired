@@ -135,18 +135,25 @@ end)
 
 -- Formats every file: C++ with clang-format, Lua with StyLua, Nix with
 -- nixfmt. Use this instead of running clang-format directly: the C++ output
--- gets three fix-ups that clang-format 23 can't do itself.
+-- gets two fix-ups that clang-format 23 can't do itself.
 --
 -- 1. clang-format wraps a signature at its trailing `->` when only the
 --    return type overflows. Our layout breaks the parameters instead, one
 --    per line like any other wrapped list, keeping `) -> T {` together;
 --    such signatures are formatted again with the parameter break forced.
--- 2. clang-format doesn't know C++26 annotations and writes
---    `struct [[=x]] S` as `struct[[= x]] S`.
--- 3. An annotated class's name goes on the line after its annotation, at
---    the same indent, so the annotation reads as a heading:
+-- 2. clang-format doesn't know C++26 annotations: it takes `[[=a, =b]]`
+--    for an attribute holding assignments and writes `[[ = a, = b ]]`, and
+--    breaks lines inside and around them. So it never sees them: each
+--    annotation that starts a line, or follows `struct`, `class` or
+--    `union`, is swapped for a placeholder comment while it runs, then put
+--    back as written. Annotations sit on their own lines above what they
+--    annotate, a class's name on the line after its annotation:
 --        struct [[=err::display("writing {path} failed")]]
 --        WriteFailed {
+--
+--        [[=cli::short_name('t'),
+--          =cli::help("Start at this colour temperature")]]
+--        std::optional<color::Temperature> temperature;
 task("fmt", function()
     set_category("plugin")
     set_menu({
@@ -202,25 +209,77 @@ task("fmt", function()
 
         local class_keys = { struct = true, class = true, union = true }
 
-        local function split_annotated_heads(formatted)
+        local placeholder = "// xmake fmt: annotation "
+        local placeholder_pattern = "^(%s*)(.-)" .. placeholder:gsub("%p", "%%%0") .. "(%d+)$"
+
+        -- Swaps each annotation that starts a line or follows a class key,
+        -- from its `[[=` to the first `]]`, for a placeholder: a line of its
+        -- own, or a comment after the class key. Whatever follows the `]]`
+        -- goes on the next line. Returns the source and the annotations,
+        -- each a list of lines with its indent and class key.
+        local function hide_annotations(source)
             local lines = {}
-            -- The indent of a head whose name clang-format wrapped onto the
-            -- next line.
-            local wrapped_indent
-            for line in formatted:gmatch("([^\n]*)\n") do
-                local indent, key, annotation, rest =
-                    line:match("^(%s*)(%a+) (%[%[=.-%]%]) ([%a_].*)$")
-                if wrapped_indent then
-                    table.insert(lines, wrapped_indent .. line:match("^%s*(.*)$"))
-                    wrapped_indent = nil
-                elseif indent and class_keys[key] then
-                    table.insert(lines, indent .. key .. " " .. annotation)
-                    table.insert(lines, indent .. rest)
-                else
-                    local head_indent, head_key = line:match("^(%s*)(%a+) %[%[=.*%]%]$")
-                    if head_indent and class_keys[head_key] then
-                        wrapped_indent = head_indent
+            local hidden = {}
+            local block
+            for line in source:gmatch("([^\n]*)\n") do
+                local text = line
+                if not block then
+                    local indent, key, rest = line:match("^(%s*)(%a+) (%[%[=.*)$")
+                    if indent and class_keys[key] then
+                        block = { indent = indent, key = key }
+                        text = indent .. rest
+                    elseif line:find("^%s*%[%[=") then
+                        block = { indent = line:match("^(%s*)") }
                     end
+                end
+                if block then
+                    local close = text:find("]]", 1, true)
+                    if close then
+                        table.insert(block, (text:sub(1, close + 1):gsub("%s+$", "")))
+                        table.insert(hidden, block)
+                        local key = block.key and block.key .. " " or ""
+                        table.insert(lines, block.indent .. key .. placeholder .. #hidden)
+                        local rest = text:sub(close + 2):match("^%s*(.-)%s*$")
+                        if rest ~= "" then
+                            table.insert(lines, block.indent .. rest)
+                        end
+                        block = nil
+                    else
+                        table.insert(block, (text:gsub("%s+$", "")))
+                    end
+                else
+                    table.insert(lines, line)
+                end
+            end
+            -- Unterminated: not an annotation after all.
+            if block then
+                table.join2(lines, block)
+            end
+            return table.concat(lines, "\n") .. "\n", hidden
+        end
+
+        -- Puts the annotations back at their placeholders' indent, keeping
+        -- each continuation line's indent relative to the first line. A
+        -- class's name, which clang-format indents as a continuation of the
+        -- head, goes back to the head's indent.
+        local function restore_annotations(formatted, hidden)
+            local lines = {}
+            local name_indent
+            for line in formatted:gmatch("([^\n]*)\n") do
+                local indent, key, index = line:match(placeholder_pattern)
+                if indent then
+                    local block = hidden[tonumber(index)]
+                    for i, original in ipairs(block) do
+                        if original:sub(1, #block.indent) == block.indent then
+                            original = original:sub(#block.indent + 1)
+                        end
+                        table.insert(lines, indent .. (i == 1 and key or "") .. original)
+                    end
+                    name_indent = block.key and indent
+                elseif name_indent then
+                    table.insert(lines, name_indent .. line:match("^%s*(.*)$"))
+                    name_indent = nil
+                else
                     table.insert(lines, line)
                 end
             end
@@ -230,15 +289,23 @@ task("fmt", function()
         local unformatted = {}
         for _, pattern in ipairs({ "src/**.cppm", "src/**.cpp", "tests/**.cppm", "tests/**.cpp" }) do
             for _, file in ipairs(os.files(path.join(projectdir, pattern))) do
-                local formatted = os.iorunv("clang-format", { file })
+                local original = io.readfile(file)
+                -- The fix-ups take the text a line at a time, each ending in
+                -- a newline, so a last line without one would be lost.
+                local complete = original:endswith("\n") and original or original .. "\n"
+                local source, hidden = hide_annotations(complete)
+                local input = os.tmpfile()
+                io.writefile(input, source)
+                local formatted = os.iorunv(
+                    "clang-format",
+                    { "--assume-filename=" .. file },
+                    { stdin = input }
+                )
+                os.rm(input)
                 formatted = break_wrapped_signatures(file, formatted)
-                for _, key in ipairs({ "struct", "class", "union" }) do
-                    formatted = formatted:gsub("%f[%w_]" .. key .. "%[%[", key .. " [[")
-                end
-                formatted = formatted:gsub("%[%[= ", "[[=")
-                formatted = split_annotated_heads(formatted)
+                formatted = restore_annotations(formatted, hidden)
 
-                if formatted ~= io.readfile(file) then
+                if formatted ~= original then
                     if check then
                         table.insert(unformatted, path.relative(file, projectdir))
                     else
