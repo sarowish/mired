@@ -13,6 +13,7 @@
 export module mired.err;
 
 import std;
+import mired.reflect;
 
 export namespace mired::err {
 
@@ -20,26 +21,11 @@ export namespace mired::err {
 // placeholder is replaced by the variant's field of that name; literal braces
 // aren't supported.
 struct Display {
-    // Annotation values must be structural, so this is a fixed-capacity
-    // string. (`std::define_static_string` would also work, but GCC 16 fails
-    // to constant-evaluate reads of its data under UBSan's null checks.)
-    char text[256]{};
-    std::size_t size = 0;
-
-    consteval explicit Display(const char* source) {
-        while (source[size] != '\0') {
-            text[size] = source[size];
-            ++size;
-        }
-    }
-
-    constexpr auto view() const -> std::string_view {
-        return {text, size};
-    }
+    reflect::FixedString<256> text;
 };
 
 consteval auto display(const char* text) -> Display {
-    return Display(text);
+    return {reflect::FixedString<256>(text)};
 }
 
 class Error;
@@ -50,15 +36,13 @@ namespace mired::err {
 
 template <typename T>
 consteval auto display_count() -> std::size_t {
-    return std::meta::annotations_of_with_type(^^T, ^^Display).size();
+    return reflect::annotation_count<Display>(^^T);
 }
 
 // The non-static data member of T called `name`, or a null reflection.
 template <typename T>
 consteval auto member_named(std::string_view name) -> std::meta::info {
-    for (auto member :
-        std::meta::nonstatic_data_members_of(^^T, std::meta::access_context::unchecked()))
-    {
+    for (const auto member : reflect::members<T>()) {
         if (std::meta::identifier_of(member) == name) {
             return member;
         }
@@ -85,9 +69,8 @@ consteval auto check_variant() -> std::string {
         return name + " needs exactly one err::display annotation";
     }
 
-    const auto display =
-        std::meta::extract<Display>(std::meta::annotations_of_with_type(^^T, ^^Display).front());
-    const auto text = display.view();
+    const auto display = *reflect::annotation<Display>(^^T);
+    const auto text = display.text.view();
     for (std::size_t open = text.find('{'); open != text.npos; open = text.find('{', open)) {
         const auto close = text.find('}', open);
         if (close == text.npos) {
@@ -129,18 +112,15 @@ inline constexpr char type_tag{};
 
 template <typename T>
 auto format_display(const T& value) -> std::string {
-    static constexpr Display display =
-        std::meta::extract<Display>(std::meta::annotations_of_with_type(^^T, ^^Display).front());
-    constexpr auto ctx = std::meta::access_context::unchecked();
-    const auto text = display.view();
+    static constexpr Display display = *reflect::annotation<Display>(^^T);
+    const auto text = display.text.view();
     std::string out;
     std::size_t done = 0;
     for (std::size_t open = text.find('{'); open != text.npos; open = text.find('{', done)) {
         const auto close = text.find('}', open);
         out += text.substr(done, open - done);
         const auto field = text.substr(open + 1, close - open - 1);
-        template for (constexpr auto member :
-            std::define_static_array(std::meta::nonstatic_data_members_of(^^T, ctx))) {
+        template for (constexpr auto member : reflect::members<T>()) {
             using Field = std::remove_cvref_t<typename[:std::meta::type_of(member):]>;
             if constexpr (std::formattable<Field, char>) {
                 if (std::meta::identifier_of(member) == field) {
