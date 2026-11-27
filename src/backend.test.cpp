@@ -1,0 +1,262 @@
+// GoogleTest's header has to come before `import std;` in the same file.
+#include <gtest/gtest.h>
+
+import std;
+import mired.backend;
+import mired.color;
+import mired.err;
+import mired.event;
+import mired.log;
+import mired.test.compositor;
+import mired.wayland;
+
+namespace {
+
+namespace backend = mired::backend;
+namespace color = mired::color;
+namespace event = mired::event;
+namespace log = mired::log;
+namespace test = mired::test;
+namespace wayland = mired::wayland;
+
+// At 6500 K every channel is a straight line from 0 to 65535: with four
+// entries, the thirds.
+const std::vector<std::uint16_t> straight{0, 21'845, 43'690, 65'535};
+
+const backend::Look identity{};
+const backend::Look neutral{.identity = false};
+const backend::Look warm{.identity = false, .temperature = color::Temperature(3400)};
+
+auto make_loop() -> event::Loop {
+    auto loop = event::Loop::create();
+    EXPECT_TRUE(loop.has_value());
+    return std::move(*loop);
+}
+
+// A compositor with a gamma manager and the given outputs, each with
+// four-entry ramps, and a connection to it.
+struct World {
+    event::Loop loop = make_loop();
+    test::Compositor compositor;
+    wayland::Connection connection;
+
+    explicit World(std::initializer_list<std::string_view> outputs)
+            : connection(connect(compositor, outputs)) {}
+
+    static auto connect(
+        test::Compositor& compositor,
+        std::initializer_list<std::string_view> outputs
+    ) -> wayland::Connection {
+        compositor.add_gamma_manager();
+        for (const auto name : outputs) {
+            compositor.add_output({.name = std::string(name), .gamma_size = 4});
+        }
+        auto connection = wayland::Connection::connect_to_fd(compositor.take_client_fd());
+        EXPECT_TRUE(connection.has_value());
+        return std::move(*connection);
+    }
+
+    // Runs `body`, which has to finish.
+    auto run(event::Task<> body) -> void {
+        const auto outcome = test::run_with(loop, compositor, connection, std::move(body));
+        ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+        EXPECT_TRUE(outcome->has_value());
+    }
+};
+
+// Two roundtrips: one for requests, one for the requests their events
+// cause (a gamma control's size causes an upload).
+auto settle(wayland::Connection& connection) -> event::Task<> {
+    co_await connection.roundtrip();
+    co_await connection.roundtrip();
+}
+
+auto apply_and_settle(
+    wayland::Connection& connection,
+    backend::WlrGammaControl& gamma,
+    backend::Look look
+) -> event::Task<> {
+    co_await gamma.ready();
+    gamma.apply(look);
+    co_await settle(connection);
+}
+
+auto names(const std::vector<test::Upload>& uploads) -> std::vector<std::string> {
+    std::vector<std::string> result;
+    for (const auto& upload : uploads) {
+        result.push_back(upload.output);
+    }
+    std::ranges::sort(result);
+    return result;
+}
+
+TEST(WlrGammaControl, ReadyFailsWithoutAGammaManager) {
+    auto loop = make_loop();
+    test::Compositor compositor;
+    auto connection = wayland::Connection::connect_to_fd(compositor.take_client_fd());
+    ASSERT_TRUE(connection.has_value());
+    backend::WlrGammaControl gamma(*connection);
+    const auto outcome = test::run_with(loop, compositor, *connection, gamma.ready());
+    ASSERT_FALSE(outcome.has_value());
+    EXPECT_TRUE(outcome.error().is<backend::GammaControlUnsupported>());
+}
+
+TEST(WlrGammaControl, UploadsRedGreenBlueRampsTheCompositorCanRead) {
+    for (const auto style : {test::ReadStyle::niri, test::ReadStyle::wlroots}) {
+        World world{"DP-1", "HDMI-A-1"};
+        world.compositor.read_uploads_like(style);
+        backend::WlrGammaControl gamma(world.connection);
+        world.run(apply_and_settle(world.connection, gamma, warm));
+
+        const auto& uploads = world.compositor.uploads();
+        EXPECT_EQ(names(uploads), (std::vector<std::string>{"DP-1", "HDMI-A-1"}));
+        for (const auto& upload : uploads) {
+            // Warm white is mostly red: red keeps its full line, and blue
+            // is cut more than green.
+            EXPECT_EQ(upload.red, straight);
+            ASSERT_EQ(upload.green.size(), 4u);
+            ASSERT_EQ(upload.blue.size(), 4u);
+            EXPECT_LT(upload.green.back(), 65'535);
+            EXPECT_LT(upload.blue.back(), upload.green.back());
+        }
+    }
+}
+
+auto apply_twice_then_settle(
+    wayland::Connection& connection,
+    backend::WlrGammaControl& gamma
+) -> event::Task<> {
+    co_await gamma.ready();
+    // Both before the gamma sizes arrive.
+    gamma.apply(warm);
+    gamma.apply(neutral);
+    co_await settle(connection);
+}
+
+TEST(WlrGammaControl, AnOutputGetsTheLatestLookOnceItsSizeArrives) {
+    World world{"DP-1"};
+    backend::WlrGammaControl gamma(world.connection);
+    world.run(apply_twice_then_settle(world.connection, gamma));
+
+    const auto& uploads = world.compositor.uploads();
+    ASSERT_EQ(uploads.size(), 1u);
+    EXPECT_EQ(uploads[0].red, straight);
+    EXPECT_EQ(uploads[0].green, straight);
+    EXPECT_EQ(uploads[0].blue, straight);
+}
+
+auto hotplug(
+    wayland::Connection& connection,
+    test::Compositor& compositor,
+    backend::WlrGammaControl& gamma,
+    std::uint32_t first
+) -> event::Task<> {
+    co_await apply_and_settle(connection, gamma, warm);
+    compositor.add_output({.name = "HDMI-A-1", .gamma_size = 4});
+    // Globals, then the output's events, then the control's size.
+    co_await settle(connection);
+    co_await connection.roundtrip();
+    compositor.remove_output(first);
+    co_await settle(connection);
+}
+
+TEST(WlrGammaControl, FollowsOutputsAsTheyComeAndGo) {
+    World world{};
+    const auto first = world.compositor.add_output({.name = "DP-1", .gamma_size = 4});
+    backend::WlrGammaControl gamma(world.connection);
+    world.run(hotplug(world.connection, world.compositor, gamma, first));
+
+    const auto& uploads = world.compositor.uploads();
+    EXPECT_EQ(names(uploads), (std::vector<std::string>{"DP-1", "HDMI-A-1"}));
+    ASSERT_EQ(uploads.size(), 2u);
+    EXPECT_EQ(uploads[0].blue, uploads[1].blue);
+    // DP-1's control went with DP-1.
+    EXPECT_EQ(world.compositor.gamma_controls(), 1);
+}
+
+auto toggle_identity(
+    wayland::Connection& connection,
+    test::Compositor& compositor,
+    backend::WlrGammaControl& gamma,
+    std::vector<int>& controls
+) -> event::Task<> {
+    co_await apply_and_settle(connection, gamma, warm);
+    controls.push_back(compositor.gamma_controls());
+    gamma.apply(identity);
+    co_await settle(connection);
+    controls.push_back(compositor.gamma_controls());
+    gamma.apply(warm);
+    co_await settle(connection);
+    controls.push_back(compositor.gamma_controls());
+}
+
+TEST(WlrGammaControl, IdentityGivesControlBackAndATemperatureTakesItAgain) {
+    World world{"DP-1", "HDMI-A-1"};
+    backend::WlrGammaControl gamma(world.connection);
+    std::vector<int> controls;
+    world.run(toggle_identity(world.connection, world.compositor, gamma, controls));
+
+    EXPECT_EQ(controls, (std::vector{2, 0, 2}));
+    // Before identity and after it.
+    EXPECT_EQ(world.compositor.uploads().size(), 4u);
+}
+
+auto fail_then_change(
+    wayland::Connection& connection,
+    test::Compositor& compositor,
+    backend::WlrGammaControl& gamma,
+    std::vector<int>& controls
+) -> event::Task<> {
+    co_await apply_and_settle(connection, gamma, warm);
+    compositor.fail_gamma_control("DP-1");
+    co_await settle(connection);
+    controls.push_back(compositor.gamma_controls());
+    gamma.apply(neutral);
+    co_await settle(connection);
+    controls.push_back(compositor.gamma_controls());
+}
+
+TEST(WlrGammaControl, AFailedOutputWaitsForTheNextChange) {
+    World world{"DP-1", "HDMI-A-1"};
+    backend::WlrGammaControl gamma(world.connection);
+    std::vector<int> controls;
+    const log::Capture capture;
+    world.run(fail_then_change(world.connection, world.compositor, gamma, controls));
+
+    // The failed control is let go and only taken again by the change.
+    EXPECT_EQ(controls, (std::vector{1, 2}));
+    ASSERT_EQ(capture.records().size(), 1u);
+    EXPECT_EQ(capture.records()[0].level, log::Level::warning);
+    // Warm on both, then neutral on both.
+    const auto& uploads = world.compositor.uploads();
+    ASSERT_EQ(uploads.size(), 4u);
+    EXPECT_EQ(
+        names({uploads.begin() + 2, uploads.end()}),
+        (std::vector<std::string>{"DP-1", "HDMI-A-1"})
+    );
+    EXPECT_EQ(uploads[2].blue, straight);
+    EXPECT_EQ(uploads[3].blue, straight);
+}
+
+auto destroy_backend(
+    wayland::Connection& connection,
+    test::Compositor& compositor,
+    std::optional<backend::WlrGammaControl>& gamma,
+    std::vector<int>& controls
+) -> event::Task<> {
+    co_await apply_and_settle(connection, *gamma, warm);
+    controls.push_back(compositor.gamma_controls());
+    gamma.reset();
+    co_await connection.roundtrip();
+    controls.push_back(compositor.gamma_controls());
+}
+
+TEST(WlrGammaControl, DestroyingItGivesBackEveryControl) {
+    World world{"DP-1", "HDMI-A-1"};
+    std::optional<backend::WlrGammaControl> gamma(std::in_place, world.connection);
+    std::vector<int> controls;
+    world.run(destroy_backend(world.connection, world.compositor, gamma, controls));
+    EXPECT_EQ(controls, (std::vector{2, 0}));
+}
+
+} // namespace

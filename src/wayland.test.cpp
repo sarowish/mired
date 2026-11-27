@@ -128,21 +128,15 @@ auto connect(test::Compositor& compositor) -> wayland::Connection {
     return std::move(*connection);
 }
 
-// Runs `body` while the compositor and the connection run, then stops them.
-auto run_with(
+// Runs `body` while the compositor and the connection run, then stops them;
+// `body` has to finish.
+auto run_to_end(
     event::Loop& loop,
     test::Compositor& compositor,
     wayland::Connection& connection,
     event::Task<> body
 ) -> void {
-    ex::inplace_stop_source stop;
-    auto services = ex::write_env(
-                        ex::when_all(compositor.run(), connection.run()),
-                        ex::prop(ex::get_stop_token, stop.get_token())
-                    )
-                    | ex::upon_stopped([]() noexcept {});
-    auto then_stop = std::move(body) | ex::then([&stop]() noexcept { stop.request_stop(); });
-    const auto outcome = loop.run(ex::when_all(std::move(services), std::move(then_stop)));
+    const auto outcome = test::run_with(loop, compositor, connection, std::move(body));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_TRUE(outcome->has_value());
 }
@@ -224,7 +218,7 @@ TEST(Outputs, AnnouncesEachOutputOnceItHasItsName) {
     Seen seen;
     const wayland::Outputs outputs(connection, seen);
 
-    run_with(loop, compositor, connection, settle(connection));
+    run_to_end(loop, compositor, connection, settle(connection));
     const Added added{{"DP-1", "Dell G2724D"}, {"HDMI-A-1", "BenQ RL2455"}};
     EXPECT_EQ(seen.added, added);
 }
@@ -240,7 +234,7 @@ TEST(Outputs, NamesOutputsBeforeVersion4ByRegistryNameAndSaysSoOnce) {
     const log::Capture capture;
     const wayland::Outputs outputs(connection, seen);
 
-    run_with(loop, compositor, connection, settle(connection));
+    run_to_end(loop, compositor, connection, settle(connection));
     // In no particular order: version 1 has nothing to wait for.
     Added added{{std::format("output-{}", three), ""}, {std::format("output-{}", one), ""}};
     std::ranges::sort(added);
@@ -257,7 +251,7 @@ TEST(Outputs, ReportsOutputsAddedAndRemovedLater) {
     Seen seen;
     const wayland::Outputs outputs(connection, seen);
 
-    run_with(loop, compositor, connection, hotplug(connection, compositor, first));
+    run_to_end(loop, compositor, connection, hotplug(connection, compositor, first));
     const Added added{{"DP-1", ""}, {"HDMI-A-1", ""}};
     EXPECT_EQ(seen.added, added);
     EXPECT_EQ(seen.removed, std::vector<std::string>{"DP-1"});
@@ -273,7 +267,7 @@ TEST(Outputs, DestroysOutputsBeforeVersion3WithoutARequest) {
     Seen seen;
     const wayland::Outputs outputs(connection, seen);
 
-    run_with(loop, compositor, connection, unplug(connection, compositor, old));
+    run_to_end(loop, compositor, connection, unplug(connection, compositor, old));
     EXPECT_EQ(seen.removed.size(), 1u);
     EXPECT_EQ(compositor.released_outputs(), 0);
 }
@@ -288,7 +282,7 @@ TEST(Outputs, HasTheGammaManagerOnlyIfTheCompositorDoes) {
         auto connection = connect(compositor);
         Seen seen;
         const wayland::Outputs outputs(connection, seen);
-        run_with(loop, compositor, connection, settle(connection));
+        run_to_end(loop, compositor, connection, settle(connection));
         EXPECT_EQ(outputs.gamma_manager() != nullptr, advertised);
     }
 }
