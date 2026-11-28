@@ -57,6 +57,12 @@
             buildInputs = with pkgs; [
               gtest
               wayland
+
+              # sd-bus, from any of these (xmake's `sd-bus-provider` option);
+              # all three so each can be built against.
+              systemd
+              elogind
+              basu
             ];
           };
         }

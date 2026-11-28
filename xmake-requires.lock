@@ -6,7 +6,16 @@
         ["beman-execution 2026.11.23#f56260b5"] = {
             version = "2026.11.23"
         },
+        ["pkgconfig::basu#fd44226e"] = {
+            version = "latest"
+        },
         ["pkgconfig::gtest_main#fd44226e"] = {
+            version = "latest"
+        },
+        ["pkgconfig::libelogind#fd44226e"] = {
+            version = "latest"
+        },
+        ["pkgconfig::libsystemd#fd44226e"] = {
             version = "latest"
         },
         ["pkgconfig::wayland-client#fd44226e"] = {

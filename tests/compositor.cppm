@@ -5,7 +5,7 @@
 //     test::Compositor compositor;
 //     compositor.add_output({.name = "DP-1"});
 //     auto connection = wayland::Connection::connect_to_fd(compositor.take_client_fd());
-//     test::run_with(loop, compositor, *connection, test_body());
+//     test::run_with(loop, test_body(), compositor.run(), connection->run());
 module;
 
 #include <wayland-server.h>
@@ -13,9 +13,7 @@ module;
 export module mired.test.compositor;
 
 import std;
-import mired.err;
 import mired.event;
-import mired.wayland;
 
 export namespace mired::test {
 
@@ -97,15 +95,5 @@ public:
 private:
     std::unique_ptr<State> state_;
 };
-
-// Runs `body` while the compositor and the connection run, and stops them
-// once `body` has succeeded or failed. (A `body` that is stopped would leave
-// them running; tests don't stop theirs.)
-auto run_with(
-    event::Loop& loop,
-    Compositor& compositor,
-    wayland::Connection& connection,
-    event::Task<> body
-) -> err::Result<std::optional<std::monostate>>;
 
 } // namespace mired::test

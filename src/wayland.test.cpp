@@ -11,6 +11,7 @@ import mired.err;
 import mired.event;
 import mired.log;
 import mired.test.compositor;
+import mired.test.run;
 import mired.wayland;
 
 namespace {
@@ -136,7 +137,7 @@ auto run_to_end(
     wayland::Connection& connection,
     event::Task<> body
 ) -> void {
-    const auto outcome = test::run_with(loop, compositor, connection, std::move(body));
+    const auto outcome = test::run_with(loop, std::move(body), compositor.run(), connection.run());
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_TRUE(outcome->has_value());
 }

@@ -84,6 +84,22 @@ add_requires("pkgconfig::gtest_main", { system = true })
 add_requires("pkgconfig::wayland-client", { system = true })
 add_requires("pkgconfig::wayland-server", { system = true })
 
+-- sd-bus, for D-Bus, comes with libsystemd, with elogind (for systems
+-- without systemd) or as basu (on its own); as with sway, the builder picks.
+-- The default isn't called `auto`: xmake reads that value as unset.
+option("sd-bus-provider", function()
+    set_default("detect")
+    set_showmenu(true)
+    set_values("detect", "libsystemd", "libelogind", "basu")
+    set_description(
+        "Where sd-bus comes from; detect takes the first found of libsystemd, libelogind, basu"
+    )
+end)
+local sd_bus_providers = { "libsystemd", "libelogind", "basu" }
+for _, provider in ipairs(sd_bus_providers) do
+    add_requires("pkgconfig::" .. provider, { system = true, optional = true })
+end
+
 set_policy("package.requires_lock", true)
 
 -- C++26 std::execution (P2300) and its task (P3552), until libstdc++ has
@@ -158,6 +174,25 @@ target("mired-lib", function()
     -- Lets `#embed` find third-party data: `#embed "cie/…"`.
     add_cxxflags("--embed-dir=$(projectdir)/third_party", { force = true })
     add_packages("beman-execution", "pkgconfig::wayland-client", { public = true })
+    -- The sd-bus provider: the one asked for, or the first found. A define
+    -- names it for the code, which includes its header (src/dbus.cppm).
+    on_config(function(target)
+        import("core.project.project")
+        local wanted = get_config("sd-bus-provider")
+        for _, provider in ipairs(sd_bus_providers) do
+            local package = project.required_package("pkgconfig::" .. provider)
+            -- An optional package that wasn't found isn't enabled.
+            if (wanted == "detect" or wanted == provider) and package and package:enabled() then
+                target:add("packages", "pkgconfig::" .. provider, { public = true })
+                target:add("defines", "MIRED_SD_BUS_" .. provider:upper(), { public = true })
+                return
+            end
+        end
+        raise(
+            wanted == "detect" and "found none of libsystemd, libelogind and basu for sd-bus"
+                or ("can't find " .. wanted .. " for sd-bus")
+        )
+    end)
 end)
 
 -- Unit tests live next to their module as `src/<name>.test.cpp`.
@@ -168,6 +203,8 @@ target("mired-test", function()
     add_files("src/**.test.cpp")
     -- Test helpers, such as the fake compositor.
     add_files("tests/*.cppm", "tests/*.cpp")
+    -- For `#include "dbus/sd-bus.h"` from tests/.
+    add_includedirs("src")
     add_packages("pkgconfig::gtest_main", "pkgconfig::wayland-server")
     -- A test that never finishes fails the run instead of stalling it.
     add_tests("default", { run_timeout = 60000 })

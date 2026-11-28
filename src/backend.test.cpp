@@ -8,6 +8,7 @@ import mired.err;
 import mired.event;
 import mired.log;
 import mired.test.compositor;
+import mired.test.run;
 import mired.wayland;
 
 namespace {
@@ -58,7 +59,8 @@ struct World {
 
     // Runs `body`, which has to finish.
     auto run(event::Task<> body) -> void {
-        const auto outcome = test::run_with(loop, compositor, connection, std::move(body));
+        const auto outcome =
+            test::run_with(loop, std::move(body), compositor.run(), connection.run());
         ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
         EXPECT_TRUE(outcome->has_value());
     }
@@ -96,7 +98,7 @@ TEST(WlrGammaControl, ReadyFailsWithoutAGammaManager) {
     auto connection = wayland::Connection::connect_to_fd(compositor.take_client_fd());
     ASSERT_TRUE(connection.has_value());
     backend::WlrGammaControl gamma(*connection);
-    const auto outcome = test::run_with(loop, compositor, *connection, gamma.ready());
+    const auto outcome = test::run_with(loop, gamma.ready(), compositor.run(), connection->run());
     ASSERT_FALSE(outcome.has_value());
     EXPECT_TRUE(outcome.error().is<backend::GammaControlUnsupported>());
 }

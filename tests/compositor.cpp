@@ -9,9 +9,7 @@ module;
 module mired.test.compositor;
 
 import std;
-import mired.err;
 import mired.event;
-import mired.wayland;
 
 namespace mired::test {
 
@@ -304,36 +302,6 @@ auto Compositor::fail_last_output(std::uint32_t code) -> std::uint32_t {
 
 auto Compositor::disconnect() -> void {
     wl_client_destroy(std::exchange(state_->client, nullptr));
-}
-
-namespace {
-
-// Runs `body`, then stops the services, whether `body` succeeded or failed:
-// they have their own stop token, which run_with's when_all can't reach.
-auto stopping(event::Task<> body, ex::inplace_stop_source& stop) -> event::Task<> {
-    auto outcome = co_await event::into_result(std::move(body));
-    stop.request_stop();
-    if (!outcome) {
-        co_yield ex::with_error(std::move(outcome).error());
-    }
-}
-
-} // namespace
-
-auto run_with(
-    event::Loop& loop,
-    Compositor& compositor,
-    wayland::Connection& connection,
-    event::Task<> body
-) -> err::Result<std::optional<std::monostate>> {
-    ex::inplace_stop_source stop;
-    auto services = ex::write_env(
-                        ex::when_all(compositor.run(), connection.run()),
-                        ex::prop(ex::get_stop_token, stop.get_token())
-                    )
-                    | ex::upon_stopped([]() noexcept {});
-    auto then_stop = stopping(std::move(body), stop);
-    return loop.run(ex::when_all(std::move(services), std::move(then_stop)));
 }
 
 } // namespace mired::test
