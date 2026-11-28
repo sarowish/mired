@@ -3,6 +3,7 @@ module mired.daemon;
 import std;
 import mired.backend;
 import mired.color;
+import mired.dbus;
 import mired.err;
 import mired.event;
 import mired.log;
@@ -12,6 +13,78 @@ namespace mired::daemon {
 
 namespace {
 
+// The look, as D-Bus clients see and change it. Every change goes to the
+// backend.
+class [[=dbus::interface(bus_name)]]
+Control {
+public:
+    // Applies `look`.
+    Control(backend::WlrGammaControl& backend, backend::Look look)
+            : backend_(&backend), look_(look) {
+        backend_->apply(look_);
+    }
+
+    // The requested temperature, in kelvins, kept while Identity is on.
+    [[=dbus::property]]
+    auto temperature() const -> std::uint32_t {
+        return look_.temperature.kelvin();
+    }
+
+    // Also turns Identity off. Fails with color::TemperatureOutOfRange.
+    auto set_temperature(std::uint32_t kelvin) -> err::Result<void> {
+        auto temperature = color::Temperature::from_kelvin(kelvin);
+        if (!temperature) {
+            return std::unexpected(std::move(temperature).error());
+        }
+        change({.identity = false, .temperature = *temperature});
+        return {};
+    }
+
+    // Whether the outputs have the compositor's own gamma.
+    [[=dbus::property]]
+    auto identity() const -> bool {
+        return look_.identity;
+    }
+
+    auto set_identity(bool value) -> err::Result<void> {
+        change({.identity = value, .temperature = look_.temperature});
+        return {};
+    }
+
+    // Moves the temperature by `delta` kelvins, as far as the supported
+    // range allows, turns Identity off, and returns the new temperature.
+    [[=dbus::method,
+      =dbus::returns("temperature")]]
+    auto adjust_temperature(std::int32_t delta) -> std::uint32_t {
+        const auto target = std::clamp<std::int64_t>(
+            std::int64_t{look_.temperature.kelvin()} + delta,
+            color::Temperature::min_kelvin,
+            color::Temperature::max_kelvin
+        );
+        // In range, so it can't fail.
+        const auto temperature =
+            color::Temperature::from_kelvin(static_cast<std::uint32_t>(target));
+        change({.identity = false, .temperature = *temperature});
+        return look_.temperature.kelvin();
+    }
+
+private:
+    auto change(backend::Look look) -> void {
+        if (look == look_) {
+            return;
+        }
+        look_ = look;
+        log::debug(
+            {{"identity", look_.identity}, {"kelvin", look_.temperature.kelvin()}},
+            "changed the look"
+        );
+        backend_->apply(look_);
+    }
+
+    backend::WlrGammaControl* backend_;
+    backend::Look look_;
+};
+
 struct Forward {
     ex::inplace_stop_source* to;
 
@@ -20,18 +93,84 @@ struct Forward {
     }
 };
 
-// Runs the connection until `end` is asked to stop, or until this is
-// stopped.
-auto serve(wayland::Connection& connection, ex::inplace_stop_source& end) -> event::Task<> {
+// Runs `task` until `end` is asked to stop, or until this is stopped.
+auto until_ended(event::Task<> task, ex::inplace_stop_source& end) -> event::Task<> {
     const auto stop = co_await ex::read_env(ex::get_stop_token);
     const ex::stop_callback_for_t<decltype(stop), Forward> forward(stop, Forward{&end});
-    auto served = co_await event::into_result(
-        ex::write_env(connection.run(), ex::prop(ex::get_stop_token, end.get_token()))
+    auto outcome = co_await event::into_result(
+        ex::write_env(std::move(task), ex::prop(ex::get_stop_token, end.get_token()))
         | ex::upon_stopped([]() noexcept {})
     );
-    if (!served) {
-        co_yield ex::with_error(std::move(served).error());
+    if (!outcome) {
+        co_yield ex::with_error(std::move(outcome).error());
     }
+}
+
+// Asks for the bus name, and says so once it's mired's.
+auto take_name(dbus::Bus& bus, bool& reconnecting) -> event::Task<> {
+    if (auto taken = co_await event::into_result(bus.request_name(bus_name)); !taken) {
+        co_yield ex::with_error(std::move(taken).error());
+    }
+    if (reconnecting) {
+        log::info({{"name", bus_name}}, "back on the session bus");
+        reconnecting = false;
+    } else {
+        log::info({{"name", bus_name}}, "on the session bus");
+    }
+}
+
+// Keeps `control` on the session bus, connecting again after a wait
+// whenever the connection is lost or the bus can't be reached, until
+// stopped. Fails if another connection has the name, or if the bus refuses
+// it some other way while connected.
+auto stay_on_the_bus(Services services, Control& control) -> event::Task<> {
+    int retry = 0;
+    // Whether the bus has been missing since it was last there; each outage
+    // gets one warning.
+    bool missing = false;
+    while (true) {
+        if (auto bus = services.connect_bus()) {
+            retry = 0;
+            auto object = dbus::Object<Control>::add(*bus, object_path, control);
+            if (!object) {
+                co_yield ex::with_error(std::move(object).error());
+            }
+            auto served =
+                co_await event::into_result(ex::when_all(bus->run(), take_name(*bus, missing)));
+            // Never succeeds: run() only ends by failing or being stopped. A
+            // failure with the connection still open is the bus refusing
+            // something, such as the name (NameTaken), which another try
+            // wouldn't change.
+            if (bus->is_open()) {
+                co_yield ex::with_error(std::move(served).error());
+            }
+            log::warning(
+                {{"error", served.error()}},
+                "lost the session bus; reconnecting when it's back"
+            );
+            missing = true;
+        } else if (!missing) {
+            log::warning(
+                {{"error", bus.error()}},
+                "can't reach the session bus; running without D-Bus until it's there"
+            );
+            missing = true;
+        } else {
+            log::debug({{"error", bus.error()}}, "still can't reach the session bus");
+        }
+        co_await event::sleep_until(
+            std::chrono::steady_clock::now() + services.backoff.wait(retry)
+        );
+        ++retry;
+    }
+}
+
+// Waits for `shutdown`, then ends the bus connection.
+auto then_leave_the_bus(event::Task<> shutdown, ex::inplace_stop_source& end_bus) -> event::Task<> {
+    if (auto done = co_await event::into_result(std::move(shutdown)); !done) {
+        co_yield ex::with_error(std::move(done).error());
+    }
+    end_bus.request_stop();
 }
 
 auto starting_look(const Settings& settings) -> backend::Look {
@@ -43,44 +182,62 @@ auto starting_look(const Settings& settings) -> backend::Look {
 
 auto operate(
     Settings settings,
-    wayland::Connection& connection,
+    Services services,
     event::Task<> shutdown,
     ex::inplace_stop_source& end_connection
 ) -> event::Task<> {
-    std::optional<backend::WlrGammaControl> gamma(std::in_place, connection);
+    std::optional<backend::WlrGammaControl> gamma(std::in_place, services.wayland);
     if (auto ready = co_await event::into_result(gamma->ready()); !ready) {
         co_yield ex::with_error(std::move(ready).error());
     }
-    gamma->apply(starting_look(settings));
-    if (settings.temperature) {
-        log::info(
-            {{"kelvin", settings.temperature->kelvin()}},
-            "applied the starting colour temperature"
-        );
-    } else {
-        log::info("started without a colour temperature; the outputs keep their gamma");
-    }
+    {
+        Control control(*gamma, starting_look(settings));
+        if (settings.temperature) {
+            log::info(
+                {{"kelvin", settings.temperature->kelvin()}},
+                "applied the starting colour temperature"
+            );
+        } else {
+            log::info("started without a colour temperature; the outputs keep their gamma");
+        }
 
-    if (auto done = co_await event::into_result(std::move(shutdown)); !done) {
-        co_yield ex::with_error(std::move(done).error());
+        // The bus comes last, so its name being there means mired works.
+        ex::inplace_stop_source end_bus;
+        auto served = co_await event::into_result(
+            ex::when_all(
+                until_ended(stay_on_the_bus(services, control), end_bus),
+                then_leave_the_bus(std::move(shutdown), end_bus)
+            )
+        );
+        if (!served) {
+            co_yield ex::with_error(std::move(served).error());
+        }
     }
     // Destroying the controls gives each output's gamma back; once the
     // compositor has answered a roundtrip, it has restored them.
     gamma.reset();
-    co_await connection.roundtrip();
+    co_await services.wayland.roundtrip();
     log::info("shut down; the outputs have the compositor's gamma again");
     end_connection.request_stop();
 }
 
 } // namespace
 
+auto Backoff::wait(int retry) const -> std::chrono::milliseconds {
+    const auto grown = std::chrono::duration<double, std::milli>(first) * std::pow(factor, retry);
+    if (grown >= longest) {
+        return longest;
+    }
+    return std::chrono::floor<std::chrono::milliseconds>(grown);
+}
+
 auto run(Settings settings, Services services, event::Task<> shutdown) -> event::Task<> {
     ex::inplace_stop_source end_connection;
     // If either fails, when_all stops the other.
     auto outcome = co_await event::into_result(
         ex::when_all(
-            serve(services.wayland, end_connection),
-            operate(settings, services.wayland, std::move(shutdown), end_connection)
+            until_ended(services.wayland.run(), end_connection),
+            operate(settings, services, std::move(shutdown), end_connection)
         )
     );
     if (!outcome) {

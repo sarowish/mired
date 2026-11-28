@@ -1,7 +1,7 @@
-// mired itself: the colour temperature it's started with, kept on every
-// output until it's told to shut down.
+// mired itself: the look it's started with, kept on every output and
+// changed over D-Bus, until it's told to shut down.
 //
-//     auto outcome = loop.run(daemon::run(settings, {.wayland = connection}, shutdown));
+//     auto outcome = loop.run(daemon::run(settings, services, shutdown));
 //
 // The caller makes the connections and decides when to shut down, so main
 // can use the real ones and tests fakes.
@@ -9,11 +9,18 @@ export module mired.daemon;
 
 import std;
 import mired.color;
+import mired.dbus;
 import mired.err;
 import mired.event;
 import mired.wayland;
 
 export namespace mired::daemon {
+
+// The name mired takes on the session bus, and its interface's name.
+inline constexpr const char* bus_name = "io.github.sarowish.Mired1";
+
+// Where its object is.
+inline constexpr const char* object_path = "/io/github/sarowish/Mired1";
 
 // What mired is started with.
 struct Settings {
@@ -21,17 +28,42 @@ struct Settings {
     std::optional<color::Temperature> temperature;
 };
 
+// How long to wait before each attempt to reach the session bus again:
+// gRPC's connection backoff (`first` × `factor`ⁿ, at most `longest`),
+// without its random jitter, which spreads many clients of one server
+// apart, while mired is one client of the bus.
+struct Backoff {
+    std::chrono::milliseconds first{1000};
+    double factor = 1.6;
+    std::chrono::milliseconds longest{120'000};
+
+    // The wait before attempt `retry`, counting from 0.
+    auto wait(int retry) const -> std::chrono::milliseconds;
+};
+
 // The connections mired works through, made by the caller.
 struct Services {
     wayland::Connection& wayland;
+    // Connects to the session bus: once at first, and again each time the
+    // connection is lost or the bus can't be reached.
+    std::function_ref<err::Result<dbus::Bus>()> connect_bus;
+    Backoff backoff = {};
 };
 
 // Applies the starting look and keeps it on every output, as outputs come
 // and go, until `shutdown` completes. Then it gives every output's gamma
-// back and waits until the compositor has restored it. Fails if the
-// compositor lacks wlr-gamma-control (backend::GammaControlUnsupported) or
-// the connection fails. Stopping it ends it without giving the gamma back
-// first; the compositor restores it when the connection closes anyway.
+// back and waits until the compositor has restored it.
+//
+// Once the starting look is applied, it also puts its object on the
+// session bus and takes the name, so clients can change the look. It runs
+// without the bus while there's none, and reconnects when the connection is
+// lost.
+//
+// Fails if the compositor lacks wlr-gamma-control
+// (backend::GammaControlUnsupported), if the Wayland connection fails, or if
+// another connection has the bus name (dbus::NameTaken). Stopping it ends it
+// without giving the gamma back first; the compositor restores it when the
+// connection closes anyway.
 auto run(Settings settings, Services services, event::Task<> shutdown) -> event::Task<>;
 
 // The exit status for an error that ended mired: 3 (LSB's "unimplemented

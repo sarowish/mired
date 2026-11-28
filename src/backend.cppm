@@ -23,6 +23,8 @@ struct Look {
     // Leave the compositor's own gamma ramps in place.
     bool identity = true;
     color::Temperature temperature = color::Temperature(color::Temperature::identity_kelvin);
+
+    auto operator==(const Look&) const -> bool = default;
 };
 
 // Puts a Look on every output, now and as outputs come and go.

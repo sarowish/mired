@@ -213,6 +213,26 @@ TEST(Wait, ADeadlineAtTheClocksStartHasPassed) {
     EXPECT_EQ(*outcome, std::optional(event::Events{}));
 }
 
+TEST(SleepUntil, EndsOnceTheDeadlinePasses) {
+    auto loop = make_loop();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+    const auto outcome = loop.run(event::sleep_until(deadline));
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_TRUE(outcome->has_value());
+    EXPECT_GE(std::chrono::steady_clock::now(), deadline);
+}
+
+TEST(SleepUntil, EndsWhenStopped) {
+    auto loop = make_loop();
+    const auto stop = []() -> event::Task<> {
+        co_await ex::just_stopped();
+    };
+    const auto hour_from_now = std::chrono::steady_clock::now() + std::chrono::hours(1);
+    const auto outcome = loop.run(ex::when_all(event::sleep_until(hour_from_now), stop()));
+    ASSERT_TRUE(outcome.has_value());
+    EXPECT_EQ(*outcome, std::nullopt);
+}
+
 TEST(Wait, BeingStoppedStopsWatchingTheFd) {
     auto loop = make_loop();
     const Pipe pipe;

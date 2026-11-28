@@ -3,6 +3,7 @@ module;
 #include <errno.h>
 #include <signal.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/signalfd.h>
 #include <sys/timerfd.h>
 #include <time.h>
@@ -299,6 +300,35 @@ auto Loop::create() -> err::Result<Loop> {
 
 auto wait(int fd, Events events, std::optional<Deadline> deadline) -> WaitSender {
     return {.fd = fd, .events = events, .deadline = deadline};
+}
+
+namespace {
+
+// Closes the fd when it goes, such as with the frame of a stopped coroutine.
+struct OwnedFd {
+    int fd;
+
+    ~OwnedFd() {
+        if (fd >= 0) {
+            close(fd);
+        }
+    }
+};
+
+} // namespace
+
+auto sleep_until(Deadline deadline) -> Task<> {
+    // A wait on an fd that never becomes ready ends at its deadline.
+    const OwnedFd never{eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
+    if (never.fd < 0) {
+        co_yield ex::with_error(
+            err::Error(err::SystemCallFailed{.call = "eventfd", .code = err::Errno::last()})
+        );
+    }
+    auto waited = co_await into_result(wait(never.fd, readable, deadline));
+    if (!waited) {
+        co_yield ex::with_error(std::move(waited).error());
+    }
 }
 
 auto Signals::create(std::initializer_list<int> signals) -> err::Result<Signals> {

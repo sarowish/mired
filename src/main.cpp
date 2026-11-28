@@ -1,5 +1,5 @@
-// The mired executable: reads the command line, then runs the daemon until
-// SIGINT or SIGTERM.
+// The mired executable: reads the command line, then runs the daemon on the
+// Wayland display and the session bus until SIGINT or SIGTERM.
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,6 +11,7 @@ import std;
 import mired.cli;
 import mired.color;
 import mired.daemon;
+import mired.dbus;
 import mired.err;
 import mired.event;
 import mired.log;
@@ -21,6 +22,7 @@ namespace {
 namespace cli = mired::cli;
 namespace color = mired::color;
 namespace daemon = mired::daemon;
+namespace dbus = mired::dbus;
 namespace event = mired::event;
 namespace ex = mired::ex;
 namespace log = mired::log;
@@ -71,7 +73,7 @@ auto run(const Options& options) -> int {
     const auto outcome = loop->run(
         daemon::run(
             {.temperature = options.temperature},
-            {.wayland = *connection},
+            {.wayland = *connection, .connect_bus = dbus::Bus::user},
             first_signal(*signals)
         )
     );

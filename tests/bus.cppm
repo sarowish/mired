@@ -65,7 +65,8 @@ public:
     // The client's end of the connection, which the caller takes over.
     auto take_client_fd() -> int;
 
-    // Handles the client's messages, until stopped or until disconnect().
+    // Handles the client's messages, until stopped or until the connection
+    // ends: the client leaving, or disconnect().
     auto run() -> event::Task<>;
 
     // Gives `name` to another client.
@@ -83,8 +84,13 @@ public:
 
     // Completes once `count` PropertiesChanged signals have arrived in all.
     // It waits for nothing but the daemon's own reading, so it shows
-    // whether the client sends them by itself.
+    // whether the client sends them by itself. One of this and
+    // name_requested at a time.
     auto changes_arrived(std::size_t count) -> event::Task<>;
+
+    // Completes once `count` RequestName calls have arrived in all. The
+    // client has said Hello by then, so calls to it can follow.
+    auto name_requested(std::size_t count) -> event::Task<>;
 
     // The daemon's end of the connection.
     auto bus() -> dbus::Bus&;

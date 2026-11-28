@@ -631,6 +631,9 @@ export namespace mired::event {
 auto wait(int fd, Events events, std::optional<Deadline> deadline = std::nullopt)
     -> WaitSender pre(fd >= 0) pre(!events.empty());
 
+// Completes once `deadline` has passed.
+auto sleep_until(Deadline deadline) -> Task<>;
+
 // Takes over some signals: blocks them for the calling thread and reads
 // them from a signalfd, so a Task can wait for them. Destroying it discards
 // those that arrived unread and unblocks the ones it blocked. Child

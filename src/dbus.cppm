@@ -311,6 +311,12 @@ public:
         return bus_.get();
     }
 
+    // False once the connection has closed, as after run() failed with
+    // ConnectionLost.
+    auto is_open() const noexcept -> bool {
+        return sd_bus_is_open(bus_.get()) > 0;
+    }
+
     // Reads and handles messages, and writes those sent, until stopped or
     // until the connection fails with ConnectionLost.
     auto run() -> event::Task<>;

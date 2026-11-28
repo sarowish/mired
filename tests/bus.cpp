@@ -32,19 +32,39 @@ struct BusDaemon::State {
     Slot peer;
     Slot signals;
     int client_fd = -1;
-    bool disconnected = false;
     std::set<std::string, std::less<>> taken;
     std::set<std::string, std::less<>> denied;
     std::set<std::string, std::less<>> owned;
     std::vector<NameRequest> requests;
     std::vector<PropertiesChanged> changes;
-    // Readable while signals have arrived that changes_arrived hasn't seen.
+    // Readable after each PropertiesChanged signal and RequestName call, for
+    // changes_arrived and name_requested.
     int arrived = -1;
 };
 
 namespace {
 
 using State = BusDaemon::State;
+
+auto note_arrival(State& state) -> void {
+    const std::uint64_t one = 1;
+    const auto written = write(state.arrived, &one, sizeof one);
+    contract_assert(written == sizeof one);
+}
+
+// Waits until `seen` holds `count` entries, checking each time `arrived`
+// says something came.
+auto until(State& state, const auto& seen, std::size_t count) -> event::Task<> {
+    while (seen.size() < count) {
+        auto ready = co_await event::into_result(event::wait(state.arrived, event::readable));
+        if (!ready) {
+            co_yield ex::with_error(std::move(ready).error());
+        }
+        std::uint64_t arrivals = 0;
+        const auto got = read(state.arrived, &arrivals, sizeof arrivals);
+        contract_assert(got == sizeof arrivals);
+    }
+}
 
 // RequestName's DBUS_NAME_FLAG_DO_NOT_QUEUE, and its replies (D-Bus
 // Specification, "Message Bus Messages").
@@ -61,6 +81,7 @@ auto request_name(State& state, sd_bus_message* message) -> int {
         return result;
     }
     state.requests.push_back({.name = name, .flags = flags});
+    note_arrival(state);
     if (state.denied.contains(name)) {
         return sd_bus_reply_method_errorf(
             message,
@@ -130,9 +151,7 @@ auto handle_signal(sd_bus_message* message, void* userdata, sd_bus_error*) -> in
         auto changes = read_changes(message);
         contract_assert(changes.has_value());
         state.changes.push_back(std::move(*changes));
-        const std::uint64_t one = 1;
-        const auto written = write(state.arrived, &one, sizeof one);
-        contract_assert(written == sizeof one);
+        note_arrival(state);
     }
     // Others may handle it too.
     return 0;
@@ -266,8 +285,8 @@ auto BusDaemon::take_client_fd() -> int {
 
 auto BusDaemon::run() -> event::Task<> {
     auto outcome = co_await event::into_result(state_->bus->run());
-    // disconnect() ends it with ConnectionLost.
-    if (!outcome && !state_->disconnected) {
+    // The connection ending, from either end, is a client leaving the bus.
+    if (!outcome && !outcome.error().is<dbus::ConnectionLost>()) {
         co_yield ex::with_error(std::move(outcome).error());
     }
 }
@@ -289,15 +308,11 @@ auto BusDaemon::properties_changed() const -> const std::vector<PropertiesChange
 }
 
 auto BusDaemon::changes_arrived(std::size_t count) -> event::Task<> {
-    while (state_->changes.size() < count) {
-        auto ready = co_await event::into_result(event::wait(state_->arrived, event::readable));
-        if (!ready) {
-            co_yield ex::with_error(std::move(ready).error());
-        }
-        std::uint64_t seen = 0;
-        const auto got = read(state_->arrived, &seen, sizeof seen);
-        contract_assert(got == sizeof seen);
-    }
+    return until(*state_, state_->changes, count);
+}
+
+auto BusDaemon::name_requested(std::size_t count) -> event::Task<> {
+    return until(*state_, state_->requests, count);
 }
 
 auto BusDaemon::bus() -> dbus::Bus& {
@@ -305,7 +320,6 @@ auto BusDaemon::bus() -> dbus::Bus& {
 }
 
 auto BusDaemon::disconnect() -> void {
-    state_->disconnected = true;
     // The fd stays open, so run()'s wait on it ends with a hangup.
     shutdown(sd_bus_get_fd(state_->bus->get()), SHUT_RDWR);
 }
