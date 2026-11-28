@@ -13,7 +13,62 @@ import mired.event;
 
 namespace mired::dbus {
 
+struct Registration {
+    Registry* registry;
+    Registration* previous = nullptr;
+    Registration* next = nullptr;
+    Slot slot;
+    std::string path;
+    const char* interface;
+    const void* object;
+    std::span<const PropertyRead> properties;
+    // The values last announced, or seen when the object was added.
+    std::vector<Value> announced;
+};
+
+struct Registry {
+    sd_bus* bus;
+    Registration* first = nullptr;
+};
+
 namespace {
+
+// Announces the object's properties that changed since last time, in one
+// PropertiesChanged signal. If it can't be sent, they're announced on a
+// later try.
+auto announce(sd_bus* bus, Registration& registration) -> void {
+    std::vector<Value> current;
+    std::vector<const char*> changed;
+    for (std::size_t i = 0; i < registration.properties.size(); ++i) {
+        const auto& property = registration.properties[i];
+        current.push_back(property.read(registration.object));
+        if (current.back() != registration.announced[i]) {
+            changed.push_back(property.name);
+        }
+    }
+    if (changed.empty()) {
+        return;
+    }
+    changed.push_back(nullptr);
+    // sd-bus reads the values from the getters itself.
+    const int result = sd_bus_emit_properties_changed_strv(
+        bus,
+        registration.path.c_str(),
+        registration.interface,
+        const_cast<char**>(changed.data())
+    );
+    if (result >= 0) {
+        registration.announced = std::move(current);
+    }
+}
+
+auto announce_all(Registry& registry) -> void {
+    for (auto* registration = registry.first; registration != nullptr;
+        registration = registration->next)
+    {
+        announce(registry.bus, *registration);
+    }
+}
 
 // sd-bus returns errors as negative errno values.
 auto code(int result) -> err::Errno {
@@ -51,14 +106,19 @@ auto on_reply(sd_bus_message* reply, void* userdata, sd_bus_error*) -> int {
 // read while sending.
 struct Waker {
     sd_bus* bus;
+    Registry* objects;
     // What run()'s current wait is for.
     bool writable = false;
     std::uint64_t timeout = 0;
     // Stops that wait; null while run() isn't waiting.
     ex::inplace_stop_source* wake = nullptr;
 
+    // Also announces the changes made since the bus last handled a message,
+    // first, so that a signal that doesn't fit in the socket wakes run()
+    // too.
     static auto before_wait(void* context) noexcept -> void {
         auto& self = *static_cast<Waker*>(context);
+        announce_all(*self.objects);
         if (self.wake == nullptr) {
             return;
         }
@@ -107,6 +167,73 @@ auto CloseBus::operator()(sd_bus* bus) const noexcept -> void {
     sd_bus_close(bus);
     sd_bus_unref(bus);
 }
+
+auto DeleteRegistry::operator()(Registry* registry) const noexcept -> void {
+    // Objects go before their bus.
+    contract_assert(registry->first == nullptr);
+    delete registry;
+}
+
+auto DeleteRegistration::operator()(Registration* registration) const noexcept -> void {
+    auto& registry = *registration->registry;
+    if (registration->previous != nullptr) {
+        registration->previous->next = registration->next;
+    } else {
+        registry.first = registration->next;
+    }
+    if (registration->next != nullptr) {
+        registration->next->previous = registration->previous;
+    }
+    delete registration;
+}
+
+auto add_object(
+    Bus& bus,
+    std::string path,
+    const char* interface,
+    const sd_bus_vtable* vtable,
+    void* object,
+    std::span<const PropertyRead> properties
+) -> err::Result<std::unique_ptr<Registration, DeleteRegistration>> {
+    Registry& registry = *bus.objects_;
+    sd_bus_slot* slot = nullptr;
+    if (const int result =
+            sd_bus_add_object_vtable(registry.bus, &slot, path.c_str(), interface, vtable, object);
+        result < 0)
+    {
+        return err::fail(
+            err::SystemCallFailed{.call = "sd_bus_add_object_vtable", .code = code(result)}
+        );
+    }
+    std::unique_ptr<Registration, DeleteRegistration> registration(new Registration{
+        .registry = &registry,
+        .previous = nullptr,
+        .next = registry.first,
+        .slot = Slot(slot),
+        .path = std::move(path),
+        .interface = interface,
+        .object = object,
+        .properties = properties,
+        .announced = {},
+    });
+    // Its values when added are already there for anyone to read.
+    for (const auto& property : properties) {
+        registration->announced.push_back(property.read(object));
+    }
+    if (registry.first != nullptr) {
+        registry.first->previous = registration.get();
+    }
+    registry.first = registration.get();
+    return registration;
+}
+
+auto fail_call(sd_bus_error* error, std::string_view interface, const err::Error& failure) -> int {
+    const auto name = std::format("{}.Error.{}", interface, failure.name());
+    const auto message = std::format("{}", failure);
+    return sd_bus_error_set(error, name.c_str(), message.c_str());
+}
+
+Bus::Bus(sd_bus* bus) : bus_(bus), objects_(new Registry{.bus = bus, .first = nullptr}) {}
 
 auto call(Message call) -> CallSender {
     return {std::move(call)};
@@ -159,6 +286,11 @@ auto Bus::connect_to_fd(int fd) -> err::Result<Bus> {
     if (const int result = sd_bus_set_bus_client(raw, 1); result < 0) {
         return failed(result);
     }
+    // Lets every peer call methods and set properties, as sd-bus does on the
+    // session bus, whose peers are all the same user.
+    if (const int result = sd_bus_set_trusted(raw, 1); result < 0) {
+        return failed(result);
+    }
     if (const int result = sd_bus_start(raw); result < 0) {
         return failed(result);
     }
@@ -172,7 +304,7 @@ auto Bus::run() -> event::Task<> {
     sd_bus* bus = bus_.get();
     const auto scheduler = co_await ex::read_env(ex::get_scheduler);
     const auto stop = co_await ex::read_env(ex::get_stop_token);
-    Waker waker{.bus = bus};
+    Waker waker{.bus = bus, .objects = objects_.get()};
     const event::BeforeWait hook(scheduler, &waker, &Waker::before_wait);
 
     while (true) {
@@ -184,6 +316,9 @@ auto Bus::run() -> event::Task<> {
             if (processed == 0) {
                 break;
             }
+            // After each message, so a change one call makes is announced
+            // even if the next undoes it.
+            announce_all(*objects_);
         }
 
         const int fd = sd_bus_get_fd(bus);

@@ -9,13 +9,38 @@
 //
 // Its own object, /test (interface test.Peer), stands in for another
 // client's: `Ping` replies with nothing, whatever it's sent, and `Ignore`
-// never replies.
+// never replies. Tests call the client's objects through bus(), and see what
+// they announce in properties_changed().
+module;
+
+#include "dbus/sd-bus.h"
+
 export module mired.test.bus;
 
 import std;
+import mired.dbus;
 import mired.event;
 
 export namespace mired::test {
+
+// A value of one of the basic types D-Bus objects use.
+using Value = std::variant<bool, std::int32_t, std::uint32_t, std::string>;
+
+// Reads a variant holding a Value; empty if it holds another type.
+auto read_variant(sd_bus_message* message) -> std::optional<Value>;
+
+// Appends `value` as a variant.
+auto append_variant(sd_bus_message* message, const Value& value) -> int;
+
+// A PropertiesChanged signal the daemon received.
+struct PropertiesChanged {
+    std::string path;
+    std::string interface;
+    std::map<std::string, Value> changed;
+    // Its serial number on the connection: messages sent later have higher
+    // ones.
+    std::uint64_t cookie;
+};
 
 // A RequestName call the daemon received.
 struct NameRequest {
@@ -27,6 +52,11 @@ struct NameRequest {
 
 class BusDaemon {
 public:
+    // The unique name the daemon gives its client in reply to Hello. Calls
+    // to the client's objects have to name it as their destination: a bus
+    // client ignores calls that don't.
+    static constexpr const char* client_name = ":1.1";
+
     BusDaemon();
     ~BusDaemon();
     BusDaemon(const BusDaemon&) = delete;
@@ -47,6 +77,17 @@ public:
 
     // Every RequestName received, in order.
     auto name_requests() const -> const std::vector<NameRequest>&;
+
+    // Every PropertiesChanged signal received, in order.
+    auto properties_changed() const -> const std::vector<PropertiesChanged>&;
+
+    // Completes once `count` PropertiesChanged signals have arrived in all.
+    // It waits for nothing but the daemon's own reading, so it shows
+    // whether the client sends them by itself.
+    auto changes_arrived(std::size_t count) -> event::Task<>;
+
+    // The daemon's end of the connection.
+    auto bus() -> dbus::Bus&;
 
     // Closes the connection.
     auto disconnect() -> void;

@@ -1,5 +1,6 @@
 module;
 
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,12 +30,16 @@ struct BusDaemon::State {
     std::optional<dbus::Bus> bus;
     Slot driver;
     Slot peer;
+    Slot signals;
     int client_fd = -1;
     bool disconnected = false;
     std::set<std::string, std::less<>> taken;
     std::set<std::string, std::less<>> denied;
     std::set<std::string, std::less<>> owned;
     std::vector<NameRequest> requests;
+    std::vector<PropertiesChanged> changes;
+    // Readable while signals have arrived that changes_arrived hasn't seen.
+    int arrived = -1;
 };
 
 namespace {
@@ -79,11 +84,57 @@ auto request_name(State& state, sd_bus_message* message) -> int {
 auto handle_driver(sd_bus_message* message, void* userdata, sd_bus_error*) -> int {
     auto& state = *static_cast<State*>(userdata);
     if (sd_bus_message_is_method_call(message, "org.freedesktop.DBus", "Hello") > 0) {
-        return sd_bus_reply_method_return(message, "s", ":1.1");
+        return sd_bus_reply_method_return(message, "s", BusDaemon::client_name);
     }
     if (sd_bus_message_is_method_call(message, "org.freedesktop.DBus", "RequestName") > 0) {
         return request_name(state, message);
     }
+    return 0;
+}
+
+auto read_changes(sd_bus_message* message) -> std::optional<PropertiesChanged> {
+    const char* interface = nullptr;
+    if (sd_bus_message_read(message, "s", &interface) < 0
+        || sd_bus_message_enter_container(message, 'a', "{sv}") < 0)
+    {
+        return std::nullopt;
+    }
+    std::uint64_t cookie = 0;
+    sd_bus_message_get_cookie(message, &cookie);
+    PropertiesChanged changes{
+        .path = sd_bus_message_get_path(message),
+        .interface = interface,
+        .changed = {},
+        .cookie = cookie,
+    };
+    while (sd_bus_message_enter_container(message, 'e', "sv") > 0) {
+        const char* name = nullptr;
+        if (sd_bus_message_read(message, "s", &name) < 0) {
+            return std::nullopt;
+        }
+        auto value = read_variant(message);
+        if (!value || sd_bus_message_exit_container(message) < 0) {
+            return std::nullopt;
+        }
+        changes.changed.emplace(name, std::move(*value));
+    }
+    return changes;
+}
+
+// Records the PropertiesChanged signals the client sends.
+auto handle_signal(sd_bus_message* message, void* userdata, sd_bus_error*) -> int {
+    auto& state = *static_cast<State*>(userdata);
+    if (sd_bus_message_is_signal(message, "org.freedesktop.DBus.Properties", "PropertiesChanged")
+        > 0)
+    {
+        auto changes = read_changes(message);
+        contract_assert(changes.has_value());
+        state.changes.push_back(std::move(*changes));
+        const std::uint64_t one = 1;
+        const auto written = write(state.arrived, &one, sizeof one);
+        contract_assert(written == sizeof one);
+    }
+    // Others may handle it too.
     return 0;
 }
 
@@ -105,6 +156,8 @@ BusDaemon::BusDaemon() : state_(std::make_unique<State>()) {
     const int paired = socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data());
     contract_assert(paired == 0);
     state_->client_fd = fds[1];
+    state_->arrived = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    contract_assert(state_->arrived >= 0);
 
     sd_bus* bus = nullptr;
     const int created = sd_bus_new(&bus);
@@ -123,18 +176,88 @@ BusDaemon::BusDaemon() : state_(std::make_unique<State>()) {
     const int driver_added =
         sd_bus_add_object(bus, &driver, "/org/freedesktop/DBus", &handle_driver, state_.get());
     const int peer_added = sd_bus_add_object(bus, &peer, "/test", &handle_peer, nullptr);
-    contract_assert(driver_added >= 0 && peer_added >= 0);
+    sd_bus_slot* signals = nullptr;
+    const int filter_added = sd_bus_add_filter(bus, &signals, &handle_signal, state_.get());
+    contract_assert(driver_added >= 0 && peer_added >= 0 && filter_added >= 0);
     state_->driver.reset(driver);
     state_->peer.reset(peer);
+    state_->signals.reset(signals);
+}
+
+auto read_variant(sd_bus_message* message) -> std::optional<Value> {
+    char type = 0;
+    const char* contents = nullptr;
+    if (sd_bus_message_peek_type(message, &type, &contents) <= 0 || type != 'v'
+        || sd_bus_message_enter_container(message, 'v', contents) < 0)
+    {
+        return std::nullopt;
+    }
+    std::optional<Value> value;
+    switch (contents[0]) {
+    case 'b': {
+        int wire = 0;
+        if (sd_bus_message_read_basic(message, 'b', &wire) > 0) {
+            value = wire != 0;
+        }
+        break;
+    }
+    case 'i': {
+        std::int32_t number = 0;
+        if (sd_bus_message_read_basic(message, 'i', &number) > 0) {
+            value = number;
+        }
+        break;
+    }
+    case 'u': {
+        std::uint32_t number = 0;
+        if (sd_bus_message_read_basic(message, 'u', &number) > 0) {
+            value = number;
+        }
+        break;
+    }
+    case 's': {
+        const char* text = nullptr;
+        if (sd_bus_message_read_basic(message, 's', &text) > 0) {
+            value = std::string(text);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    if (sd_bus_message_exit_container(message) < 0) {
+        return std::nullopt;
+    }
+    return value;
+}
+
+auto append_variant(sd_bus_message* message, const Value& value) -> int {
+    return std::visit(
+        [&](const auto& held) {
+            using Held = std::remove_cvref_t<decltype(held)>;
+            if constexpr (std::same_as<Held, bool>) {
+                return sd_bus_message_append(message, "v", "b", held ? 1 : 0);
+            } else if constexpr (std::same_as<Held, std::int32_t>) {
+                return sd_bus_message_append(message, "v", "i", held);
+            } else if constexpr (std::same_as<Held, std::uint32_t>) {
+                return sd_bus_message_append(message, "v", "u", held);
+            } else {
+                return sd_bus_message_append(message, "v", "s", held.c_str());
+            }
+        },
+        value
+    );
 }
 
 BusDaemon::~BusDaemon() {
     if (state_->client_fd >= 0) {
         close(state_->client_fd);
     }
+    close(state_->arrived);
     // Before the connection: their callbacks would see a freed State.
     state_->driver.reset();
     state_->peer.reset();
+    state_->signals.reset();
 }
 
 auto BusDaemon::take_client_fd() -> int {
@@ -159,6 +282,26 @@ auto BusDaemon::deny(std::string name) -> void {
 
 auto BusDaemon::name_requests() const -> const std::vector<NameRequest>& {
     return state_->requests;
+}
+
+auto BusDaemon::properties_changed() const -> const std::vector<PropertiesChanged>& {
+    return state_->changes;
+}
+
+auto BusDaemon::changes_arrived(std::size_t count) -> event::Task<> {
+    while (state_->changes.size() < count) {
+        auto ready = co_await event::into_result(event::wait(state_->arrived, event::readable));
+        if (!ready) {
+            co_yield ex::with_error(std::move(ready).error());
+        }
+        std::uint64_t seen = 0;
+        const auto got = read(state_->arrived, &seen, sizeof seen);
+        contract_assert(got == sizeof seen);
+    }
+}
+
+auto BusDaemon::bus() -> dbus::Bus& {
+    return *state_->bus;
 }
 
 auto BusDaemon::disconnect() -> void {

@@ -7,7 +7,39 @@
 //     co_await bus->request_name("io.github.sarowish.Mired1");
 //
 // Method calls are asynchronous: `call` sends one and completes with the
-// reply, and calls made from a handler are answered by later dispatches.
+// reply.
+//
+// An object on the bus is a class whose annotated member functions make up a
+// D-Bus interface, and Object puts one on a Bus:
+//
+//     class [[=dbus::interface("io.github.sarowish.Mired1")]]
+//     Control {
+//     public:
+//         [[=dbus::property]]
+//         auto temperature() const -> std::uint32_t;
+//         auto set_temperature(std::uint32_t kelvin) -> err::Result<void>;
+//
+//         [[=dbus::method,
+//           =dbus::returns("temperature")]]
+//         auto adjust_temperature(std::int32_t delta) -> err::Result<std::uint32_t>;
+//     };
+//
+//     auto object = dbus::Object<Control>::add(*bus, "/io/github/sarowish/Mired1", control);
+//
+// Names go from snake_case to D-Bus's CamelCase: the property Temperature,
+// the method AdjustTemperature. Parameters keep theirs, and dbus::returns
+// names what a method returns: AdjustTemperature(i delta) -> (u temperature),
+// as introspection shows it (except with basu, which has no names). A
+// failing setter or
+// method answers with the error <interface>.Error.<variant name>, such as
+// io.github.sarowish.Mired1.Error.TemperatureOutOfRange, and the error's text
+// as its message.
+//
+// Changed properties are announced with PropertiesChanged, found by
+// comparing every property with what was last announced: after each message
+// the bus handles, which catches changes D-Bus calls make, and each time the
+// loop is about to wait, which catches every other change. So getters have
+// to be cheap and change nothing.
 module;
 
 #include "dbus/sd-bus.h"
@@ -17,6 +49,7 @@ export module mired.dbus;
 import std;
 import mired.err;
 import mired.event;
+import mired.reflect;
 
 export namespace mired::dbus {
 
@@ -193,6 +226,30 @@ struct CloseBus {
     auto operator()(sd_bus* bus) const noexcept -> void;
 };
 
+// The objects on a bus, and what each last announced; defined in dbus.cpp.
+struct Registry;
+
+struct DeleteRegistry {
+    auto operator()(Registry* registry) const noexcept -> void;
+};
+
+// One object on a bus.
+struct Registration;
+
+struct DeleteRegistration {
+    auto operator()(Registration* registration) const noexcept -> void;
+};
+
+// A property's value, as kept to see whether it changed.
+using Value = std::variant<bool, std::int32_t, std::uint32_t, std::string>;
+
+// How to read one of an object's properties.
+struct PropertyRead {
+    // The D-Bus name.
+    const char* name;
+    auto (*read)(const void* object) -> Value;
+};
+
 } // namespace mired::dbus
 
 export namespace mired::dbus {
@@ -215,6 +272,26 @@ auto method_call(
 
 // A connection to a D-Bus bus. Messages are read and handled, and those
 // sent are written, while run() runs.
+class Bus;
+
+} // namespace mired::dbus
+
+namespace mired::dbus {
+
+// Puts `object` on `bus` at `path`, with `vtable` describing `interface`.
+auto add_object(
+    Bus& bus,
+    std::string path,
+    const char* interface,
+    const sd_bus_vtable* vtable,
+    void* object,
+    std::span<const PropertyRead> properties
+) -> err::Result<std::unique_ptr<Registration, DeleteRegistration>>;
+
+} // namespace mired::dbus
+
+export namespace mired::dbus {
+
 class Bus {
 public:
     // To the user's session bus: $DBUS_SESSION_BUS_ADDRESS, or
@@ -243,9 +320,601 @@ public:
     auto request_name(std::string name) -> event::Task<>;
 
 private:
-    explicit Bus(sd_bus* bus) : bus_(bus) {}
+    friend auto add_object(
+        Bus& bus,
+        std::string path,
+        const char* interface,
+        const sd_bus_vtable* vtable,
+        void* object,
+        std::span<const PropertyRead> properties
+    ) -> err::Result<std::unique_ptr<Registration, DeleteRegistration>>;
+
+    explicit Bus(sd_bus* bus);
 
     std::unique_ptr<sd_bus, CloseBus> bus_;
+    // On the heap, so objects can point to it while the Bus moves.
+    std::unique_ptr<Registry, DeleteRegistry> objects_;
+};
+
+} // namespace mired::dbus
+
+export namespace mired::dbus {
+
+struct Interface {
+    reflect::FixedString<256> name;
+};
+
+struct Property {};
+
+struct Method {};
+
+struct Returns {
+    reflect::FixedString<256> name;
+};
+
+// On a class: the name of the D-Bus interface its annotated members make up.
+consteval auto interface(const char* name) -> Interface {
+    return {reflect::FixedString<256>(name)};
+}
+
+// On a const member function taking nothing: a property, read with it. A
+// member function `set_<name>` taking the property's type and returning
+// err::Result<void> makes it writable.
+inline constexpr Property property{};
+
+// On a member function: a method. It runs to completion before the reply.
+inline constexpr Method method{};
+
+// On a method that returns a value: the value's name. D-Bus names a
+// method's arguments either all or none, and a return value has no name in
+// C++.
+consteval auto returns(const char* name) -> Returns {
+    return {reflect::FixedString<256>(name)};
+}
+
+} // namespace mired::dbus
+
+namespace mired::dbus {
+
+// Aliases to reflect: std's are using-declarations, which `^^` can't take.
+using Int32 = std::int32_t;
+using Uint32 = std::uint32_t;
+
+// The D-Bus type code of `type` (D-Bus Specification, "Basic types"), for
+// the types objects can use, or 0 for any other.
+consteval auto type_code(std::meta::info type) -> char {
+    const auto real = std::meta::dealias(std::meta::remove_cvref(type));
+    if (real == ^^bool) {
+        return 'b';
+    }
+    if (real == std::meta::dealias(^^Int32)) {
+        return 'i';
+    }
+    if (real == std::meta::dealias(^^Uint32)) {
+        return 'u';
+    }
+    if (real == std::meta::dealias(^^std::string)) {
+        return 's';
+    }
+    return 0;
+}
+
+consteval auto is_result(std::meta::info type) -> bool {
+    const auto real = std::meta::dealias(type);
+    if (!std::meta::has_template_arguments(real) || std::meta::template_of(real) != ^^std::expected)
+    {
+        return false;
+    }
+    return std::meta::dealias(std::meta::template_arguments_of(real)[1]) == ^^err::Error;
+}
+
+// What a method or property returns to the caller: T for err::Result<T>.
+consteval auto returned_value(std::meta::info type) -> std::meta::info {
+    return is_result(type) ? std::meta::template_arguments_of(std::meta::dealias(type))[0] : type;
+}
+
+// The public, named member functions of `type`, other than constructors,
+// destructors and assignments. Not a template: a consteval template over
+// members_of crashes GCC 16 here, as in mired.wayland.
+consteval auto functions_of(std::meta::info type) -> std::vector<std::meta::info> {
+    std::vector<std::meta::info> functions;
+    for (const auto member : std::meta::members_of(type, std::meta::access_context::unprivileged()))
+    {
+        if (std::meta::is_function(member) && std::meta::has_identifier(member)
+            && !std::meta::is_special_member_function(member))
+        {
+            functions.push_back(member);
+        }
+    }
+    return functions;
+}
+
+consteval auto functions_with(
+    std::meta::info type,
+    std::meta::info annotation
+) -> std::vector<std::meta::info> {
+    std::vector<std::meta::info> found;
+    for (const auto function : functions_of(type)) {
+        if (!std::meta::annotations_of_with_type(function, annotation).empty()) {
+            found.push_back(function);
+        }
+    }
+    return found;
+}
+
+// The property `getter`'s setter, or a null reflection.
+consteval auto setter_of(std::meta::info type, std::meta::info getter) -> std::meta::info {
+    const auto name = "set_" + std::string(std::meta::identifier_of(getter));
+    for (const auto function : functions_of(type)) {
+        if (std::meta::identifier_of(function) == name) {
+            return function;
+        }
+    }
+    return {};
+}
+
+// Whether `name` can name a D-Bus member or argument (D-Bus Specification,
+// "Member names").
+consteval auto is_member_name(std::string_view name) -> bool {
+    const auto letter = [](char c) {
+        return ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || c == '_';
+    };
+    const auto digit = [](char c) {
+        return '0' <= c && c <= '9';
+    };
+    return !name.empty() && name.size() <= 255 && letter(name.front())
+           && std::ranges::all_of(name, [&](char c) { return letter(c) || digit(c); });
+}
+
+// `adjust_temperature` as `AdjustTemperature`.
+consteval auto camel_case(std::string_view snake) -> std::string {
+    std::string camel;
+    bool upper = true;
+    for (const char c : snake) {
+        if (c == '_') {
+            upper = true;
+            continue;
+        }
+        camel += upper && 'a' <= c && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+        upper = false;
+    }
+    return camel;
+}
+
+// Text sd-bus's vtable points to, kept in static storage. Each FixedString
+// is zero-filled past its text, so its text ends in a null character.
+using Text = reflect::FixedString<256>;
+
+struct MethodText {
+    Text member;
+    Text signature;
+    Text result;
+    // Each parameter's name, then the result's, each followed by a null
+    // character, as sd-bus's introspection reads them.
+    Text names;
+};
+
+struct PropertyText {
+    Text member;
+    Text signature;
+};
+
+consteval auto method_text(std::meta::info function) -> MethodText {
+    std::string signature;
+    std::string names;
+    for (const auto parameter : std::meta::parameters_of(function)) {
+        signature += type_code(std::meta::type_of(parameter));
+        names += std::meta::identifier_of(parameter);
+        names += '\0';
+    }
+    const auto returned = returned_value(std::meta::return_type_of(function));
+    std::string result;
+    if (returned != ^^void) {
+        result = std::string(1, type_code(returned));
+        names += reflect::annotation<Returns>(function)->name.view();
+        names += '\0';
+    }
+    return {
+        .member = Text(camel_case(std::meta::identifier_of(function))),
+        .signature = Text(signature),
+        .result = Text(result),
+        .names = Text(names),
+    };
+}
+
+consteval auto property_text(std::meta::info getter) -> PropertyText {
+    return {
+        .member = Text(camel_case(std::meta::identifier_of(getter))),
+        .signature = Text(std::string(1, type_code(std::meta::return_type_of(getter)))),
+    };
+}
+
+} // namespace mired::dbus
+
+export namespace mired::dbus {
+
+// Problems with `type` as an object's class, or an empty string if there
+// are none. Object checks this with a static_assert, so the message becomes
+// the compile error.
+consteval auto check_interface(std::meta::info type) -> std::string {
+    const auto name = std::string(std::meta::identifier_of(type));
+    if (std::meta::annotations_of_with_type(type, ^^Interface).size() != 1) {
+        return name + " needs exactly one dbus::interface";
+    }
+    for (const auto member :
+        std::meta::nonstatic_data_members_of(type, std::meta::access_context::unchecked()))
+    {
+        if (!std::meta::annotations_of_with_type(member, ^^Property).empty()
+            || !std::meta::annotations_of_with_type(member, ^^Method).empty()
+            || !std::meta::annotations_of_with_type(member, ^^Returns).empty())
+        {
+            return std::string(std::meta::identifier_of(member))
+                   + ": dbus::property, dbus::method and dbus::returns go on member functions";
+        }
+    }
+    const auto functions = functions_of(type);
+    for (const auto function : functions) {
+        const auto function_name = std::string(std::meta::identifier_of(function));
+        const bool is_property = !std::meta::annotations_of_with_type(function, ^^Property).empty();
+        const bool is_method = !std::meta::annotations_of_with_type(function, ^^Method).empty();
+        const auto returns_count = reflect::annotation_count<Returns>(function);
+        if (returns_count != 0 && !is_method) {
+            return function_name + ": dbus::returns goes on a dbus::method";
+        }
+        if (!is_property && !is_method) {
+            continue;
+        }
+        if (is_property && is_method) {
+            return function_name + " can't be both a dbus::property and a dbus::method";
+        }
+        const auto same_name = [&](std::meta::info other) {
+            return std::meta::identifier_of(other) == function_name;
+        };
+        if (std::ranges::count_if(functions, same_name) > 1) {
+            return function_name + " is overloaded";
+        }
+        if (std::meta::is_static_member(function)) {
+            return function_name + " must be a non-static member function";
+        }
+
+        if (is_property) {
+            const auto value = std::meta::return_type_of(function);
+            if (!std::meta::is_const(function) || !std::meta::parameters_of(function).empty()) {
+                return function_name
+                       + ": a dbus::property must be a const member function taking nothing";
+            }
+            if (type_code(value) == 0) {
+                return function_name
+                       + ": a property must be bool, std::int32_t, std::uint32_t or std::string";
+            }
+            if (const auto setter = setter_of(type, function); setter != std::meta::info{}) {
+                const auto parameters = std::meta::parameters_of(setter);
+                const bool takes_value =
+                    parameters.size() == 1
+                    && std::meta::dealias(
+                           std::meta::remove_cvref(std::meta::type_of(parameters[0]))
+                       ) == std::meta::dealias(value);
+                const auto returned = std::meta::return_type_of(setter);
+                if (!takes_value || !is_result(returned) || returned_value(returned) != ^^void) {
+                    return "set_" + function_name
+                           + " must take the property's type and return err::Result<void>";
+                }
+            }
+        } else {
+            for (const auto parameter : std::meta::parameters_of(function)) {
+                if (type_code(std::meta::type_of(parameter)) == 0) {
+                    return function_name
+                           + ": a method's parameters must be bool, std::int32_t, std::uint32_t "
+                             "or std::string";
+                }
+                if (!std::meta::has_identifier(parameter)) {
+                    return function_name + ": name every parameter; D-Bus shows the names";
+                }
+            }
+            const auto value = returned_value(std::meta::return_type_of(function));
+            if (type_code(value) == 0 && value != ^^void) {
+                return function_name
+                       + ": a method must return void, a property's type, or err::Result of either";
+            }
+            if (value == ^^void) {
+                if (returns_count != 0) {
+                    return function_name + " returns nothing, so it takes no dbus::returns";
+                }
+            } else if (returns_count != 1) {
+                return function_name + " returns a value, so it needs exactly one dbus::returns";
+            } else if (!is_member_name(reflect::annotation<Returns>(function)->name.view())) {
+                return function_name
+                       + ": dbus::returns takes letters, digits and underscores, not starting "
+                         "with a digit";
+            }
+        }
+    }
+    return {};
+}
+
+template <typename T>
+consteval auto check_interface() -> std::string {
+    return check_interface(^^T);
+}
+
+} // namespace mired::dbus
+
+namespace mired::dbus {
+
+template <typename V>
+auto append(sd_bus_message* message, const V& value) -> int {
+    if constexpr (std::same_as<V, bool>) {
+        const int wire = value ? 1 : 0;
+        return sd_bus_message_append_basic(message, 'b', &wire);
+    } else if constexpr (std::same_as<V, std::string>) {
+        return sd_bus_message_append_basic(message, 's', value.c_str());
+    } else {
+        return sd_bus_message_append_basic(message, type_code(^^V), &value);
+    }
+}
+
+template <typename V>
+auto read(sd_bus_message* message, V& value) -> int {
+    if constexpr (std::same_as<V, bool>) {
+        int wire = 0;
+        const int result = sd_bus_message_read_basic(message, 'b', &wire);
+        value = wire != 0;
+        return result;
+    } else if constexpr (std::same_as<V, std::string>) {
+        const char* text = nullptr;
+        const int result = sd_bus_message_read_basic(message, 's', &text);
+        if (result > 0) {
+            value = text;
+        }
+        return result;
+    } else {
+        return sd_bus_message_read_basic(message, type_code(^^V), &value);
+    }
+}
+
+// Answers `call` with `value`.
+template <typename V>
+auto reply(sd_bus_message* call, const V& value) -> int {
+    sd_bus_message* raw = nullptr;
+    if (const int result = sd_bus_message_new_method_return(call, &raw); result < 0) {
+        return result;
+    }
+    const Message message(raw);
+    if (const int result = append(raw, value); result < 0) {
+        return result;
+    }
+    return sd_bus_send(nullptr, raw, nullptr);
+}
+
+// Fails a call or a property write with `failure`, as the error
+// <interface>.Error.<variant name> with the error's text; returns what the
+// callback has to.
+auto fail_call(sd_bus_error* error, std::string_view interface, const err::Error& failure) -> int;
+
+template <typename T>
+inline constexpr auto interface_name = *reflect::annotation<Interface>(^^T);
+
+template <typename T>
+inline constexpr auto method_functions = std::define_static_array(functions_with(^^T, ^^Method));
+
+template <typename T>
+inline constexpr auto property_functions =
+    std::define_static_array(functions_with(^^T, ^^Property));
+
+template <typename T>
+inline constexpr auto method_texts = [] {
+    std::array<MethodText, method_functions<T>.size()> texts{};
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        texts[i] = method_text(method_functions<T>[i]);
+    }
+    return texts;
+}();
+
+template <typename T>
+inline constexpr auto property_texts = [] {
+    std::array<PropertyText, property_functions<T>.size()> texts{};
+    for (std::size_t i = 0; i < texts.size(); ++i) {
+        texts[i] = property_text(property_functions<T>[i]);
+    }
+    return texts;
+}();
+
+template <typename T, std::meta::info Getter>
+auto get_property(
+    sd_bus*,
+    const char*,
+    const char*,
+    const char*,
+    sd_bus_message* reply,
+    void* object,
+    sd_bus_error*
+) -> int {
+    return append(reply, static_cast<const T*>(object)->[:Getter:]());
+}
+
+template <typename T, std::meta::info Getter>
+auto read_property(const void* object) -> Value {
+    return Value(static_cast<const T*>(object)->[:Getter:]());
+}
+
+template <typename T, std::meta::info Setter>
+auto set_property(
+    sd_bus*,
+    const char*,
+    const char* interface,
+    const char*,
+    sd_bus_message* value,
+    void* object,
+    sd_bus_error* error
+) -> int {
+    using V =
+        std::remove_cvref_t<typename[:std::meta::type_of(std::meta::parameters_of(Setter)[0]):]>;
+    V decoded{};
+    if (const int result = read(value, decoded); result < 0) {
+        return result;
+    }
+    auto result = static_cast<T*>(object)->[:Setter:](std::move(decoded));
+    if (!result) {
+        return fail_call(error, interface, result.error());
+    }
+    return 0;
+}
+
+consteval auto argument_types(std::meta::info function) -> std::vector<std::meta::info> {
+    std::vector<std::meta::info> types;
+    for (const auto parameter : std::meta::parameters_of(function)) {
+        types.push_back(std::meta::remove_cvref(std::meta::type_of(parameter)));
+    }
+    return types;
+}
+
+template <typename T, std::meta::info Function>
+auto call_method(sd_bus_message* message, void* object, sd_bus_error* error) -> int {
+    using Arguments = typename[:std::meta::substitute(^^std::tuple, argument_types(Function)):];
+    using Returned = typename[:std::meta::return_type_of(Function):];
+    Arguments arguments;
+    int status = 0;
+    std::apply(
+        [&](auto&... argument) { ((status = status < 0 ? status : read(message, argument)), ...); },
+        arguments
+    );
+    if (status < 0) {
+        return status;
+    }
+    auto& self = *static_cast<T*>(object);
+    const auto invoke = [&] {
+        return std::apply(
+            [&](auto&... argument) { return self.[:Function:](std::move(argument)...); },
+            arguments
+        );
+    };
+    int result = 0;
+    if constexpr (std::is_void_v<Returned>) {
+        invoke();
+        result = sd_bus_reply_method_return(message, nullptr);
+    } else if constexpr (is_result(^^Returned)) {
+        auto returned = invoke();
+        if (!returned) {
+            return fail_call(error, interface_name<T>.name.view(), returned.error());
+        }
+        if constexpr (std::is_void_v<typename Returned::value_type>) {
+            result = sd_bus_reply_method_return(message, nullptr);
+        } else {
+            result = reply(message, *returned);
+        }
+    } else {
+        result = reply(message, invoke());
+    }
+    // Positive: the call is answered.
+    return result < 0 ? result : 1;
+}
+
+// sd-bus's description of T's interface: its methods, then its properties.
+// Each property announces its changes with its value. In static storage,
+// whose unused bytes are zero, as sd-bus needs.
+template <typename T>
+inline constexpr auto vtable = [] {
+    std::array<sd_bus_vtable, method_functions<T>.size() + property_functions<T>.size() + 2>
+        table{};
+    std::size_t entry = 0;
+    table[entry++] = sd_bus_vtable SD_BUS_VTABLE_START(0);
+    std::size_t index = 0;
+    template for (constexpr auto function : method_functions<T>) {
+        const auto& text = method_texts<T>[index++];
+#if defined(SD_BUS_METHOD_WITH_NAMES)
+        table[entry++] = sd_bus_vtable SD_BUS_METHOD_WITH_NAMES(
+            text.member.text,
+            text.signature.text,
+            text.names.text,
+            text.result.text,
+            ,
+            (&call_method<T, function>),
+            0
+        );
+#else
+        // basu: without parameter names.
+        table[entry++] = sd_bus_vtable SD_BUS_METHOD(
+            text.member.text,
+            text.signature.text,
+            text.result.text,
+            (&call_method<T, function>),
+            0
+        );
+#endif
+    }
+    index = 0;
+    template for (constexpr auto getter : property_functions<T>) {
+        const auto& text = property_texts<T>[index++];
+        constexpr auto setter = setter_of(^^T, getter);
+        if constexpr (setter == std::meta::info{}) {
+            table[entry++] = sd_bus_vtable SD_BUS_PROPERTY(
+                text.member.text,
+                text.signature.text,
+                (&get_property<T, getter>),
+                0,
+                SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE
+            );
+        } else {
+            table[entry++] = sd_bus_vtable SD_BUS_WRITABLE_PROPERTY(
+                text.member.text,
+                text.signature.text,
+                (&get_property<T, getter>),
+                (&set_property<T, setter>),
+                0,
+                SD_BUS_VTABLE_PROPERTY_EMITS_CHANGE
+            );
+        }
+    }
+    table[entry++] = sd_bus_vtable SD_BUS_VTABLE_END;
+    return table;
+}();
+
+template <typename T>
+inline constexpr auto property_reads = [] {
+    std::array<PropertyRead, property_functions<T>.size()> reads{};
+    std::size_t index = 0;
+    template for (constexpr auto getter : property_functions<T>) {
+        reads[index] = {
+            .name = property_texts<T>[index].member.text,
+            .read = &read_property<T, getter>,
+        };
+        ++index;
+    }
+    return reads;
+}();
+
+} // namespace mired::dbus
+
+export namespace mired::dbus {
+
+// An object on a bus, there until the Object goes. T's annotated member
+// functions make up its interface (see the top of this file).
+template <typename T>
+class Object {
+public:
+    // Puts `object` on `bus` at `path`. The bus and the object have to
+    // outlive the Object.
+    static auto add(Bus& bus, std::string path, T& object) -> err::Result<Object> {
+        static_assert(check_interface<T>().empty(), check_interface<T>());
+        auto registration = add_object(
+            bus,
+            std::move(path),
+            interface_name<T>.name.text,
+            vtable<T>.data(),
+            &object,
+            property_reads<T>
+        );
+        if (!registration) {
+            return std::unexpected(std::move(registration).error());
+        }
+        return Object(std::move(*registration));
+    }
+
+private:
+    explicit Object(std::unique_ptr<Registration, DeleteRegistration> registration)
+            : registration_(std::move(registration)) {}
+
+    std::unique_ptr<Registration, DeleteRegistration> registration_;
 };
 
 } // namespace mired::dbus
