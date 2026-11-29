@@ -52,6 +52,11 @@ public:
 
     auto apply(const Look& look) -> void;
 
+    // Completes once the compositor has every ramp apply() has asked for so
+    // far. A new gamma control sends its ramps only when the compositor has
+    // said its size. The connection has to be running.
+    auto settled() -> event::Task<>;
+
 private:
     struct OutputEvents {
         WlrGammaControl* backend;

@@ -15,6 +15,7 @@ import mired.dbus;
 import mired.err;
 import mired.event;
 import mired.log;
+import mired.notify;
 import mired.wayland;
 
 namespace {
@@ -26,6 +27,7 @@ namespace dbus = mired::dbus;
 namespace event = mired::event;
 namespace ex = mired::ex;
 namespace log = mired::log;
+namespace notify = mired::notify;
 namespace wayland = mired::wayland;
 
 constexpr std::string_view program = "mired";
@@ -70,10 +72,13 @@ auto run(const Options& options) -> int {
         log::error({{"error", connection.error()}}, "can't start");
         return 1;
     }
+    const auto ready = [] {
+        return notify::ready();
+    };
     const auto outcome = loop->run(
         daemon::run(
             {.temperature = options.temperature},
-            {.wayland = *connection, .connect_bus = dbus::Bus::user},
+            {.wayland = *connection, .connect_bus = dbus::Bus::user, .ready = ready},
             first_signal(*signals)
         )
     );

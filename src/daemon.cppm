@@ -47,12 +47,19 @@ struct Services {
     // Connects to the session bus: once at first, and again each time the
     // connection is lost or the bus can't be reached.
     std::function_ref<err::Result<dbus::Bus>()> connect_bus;
+    // Tells whatever started mired that it's ready, such as with
+    // notify::ready(). Its failure ends mired.
+    std::function_ref<err::Result<void>()> ready;
     Backoff backoff = {};
 };
 
 // Applies the starting look and keeps it on every output, as outputs come
 // and go, until `shutdown` completes. Then it gives every output's gamma
 // back and waits until the compositor has restored it.
+//
+// It's ready once the compositor has the starting look, or, without one,
+// once it's known to have wlr-gamma-control; then it calls
+// `services.ready`, before the bus, which mired doesn't need.
 //
 // Once the starting look is applied, it also puts its object on the
 // session bus and takes the name, so clients can change the look. It runs

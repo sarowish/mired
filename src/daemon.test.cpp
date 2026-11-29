@@ -48,6 +48,10 @@ struct World {
     // How many attempts to reach the bus fail before one succeeds.
     int unreachable = 0;
     std::size_t connected = 0;
+    // What mired's call to say it's ready does.
+    std::function<err::Result<void>()> on_ready = [] {
+        return err::Result<void>{};
+    };
 
     explicit World(bool gamma_manager = true) : connection(connect(compositor, gamma_manager)) {}
 
@@ -84,6 +88,9 @@ struct World {
         const auto connect = [this] {
             return connect_bus();
         };
+        const auto ready = [this] {
+            return on_ready();
+        };
         // Milliseconds, so reconnecting doesn't slow the tests down.
         const daemon::Backoff backoff{
             .first = std::chrono::milliseconds(1),
@@ -94,7 +101,7 @@ struct World {
             loop,
             daemon::run(
                 settings,
-                {.wayland = connection, .connect_bus = connect, .backoff = backoff},
+                {.wayland = connection, .connect_bus = connect, .ready = ready, .backoff = backoff},
                 std::move(shutdown)
             ),
             compositor.run(),
@@ -137,12 +144,53 @@ TEST(Daemon, PutsTheStartingTemperatureOnEveryOutput) {
 
 TEST(Daemon, WithoutATemperatureTheOutputsKeepTheirGamma) {
     World world;
+    int readied = 0;
+    world.on_ready = [&] {
+        ++readied;
+        return err::Result<void>{};
+    };
     int controls = -1;
     const auto outcome = world.run({}, once_applied(world.connection, world.compositor, controls));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     // Holding a control would keep other tools off the output.
     EXPECT_EQ(controls, 0);
     EXPECT_TRUE(world.compositor.uploads().empty());
+    // Applying nothing doesn't keep it from being ready.
+    EXPECT_EQ(readied, 1);
+}
+
+TEST(Daemon, IsReadyOnceTheCompositorHasTheStartingLook) {
+    World world;
+    std::vector<std::size_t> uploads_when_ready;
+    world.on_ready = [&] {
+        uploads_when_ready.push_back(world.compositor.uploads().size());
+        return err::Result<void>{};
+    };
+    int controls = 0;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        once_applied(world.connection, world.compositor, controls)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    // Once, with both outputs' ramps already there.
+    EXPECT_EQ(uploads_when_ready, std::vector<std::size_t>{2});
+}
+
+TEST(Daemon, FailsWithStatus1WhenItCantSayItsReady) {
+    World world;
+    world.on_ready = [] -> err::Result<void> {
+        return err::fail(err::SystemCallFailed{.call = "send", .code = {ECONNREFUSED}});
+    };
+    int controls = 0;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        once_applied(world.connection, world.compositor, controls)
+    );
+    ASSERT_FALSE(outcome.has_value());
+    EXPECT_TRUE(outcome.error().is<err::SystemCallFailed>()) << std::format("{}", outcome.error());
+    EXPECT_EQ(daemon::exit_status(outcome.error()), 1);
+    // It never got on the bus.
+    EXPECT_TRUE(world.buses[0].name_requests().empty());
 }
 
 TEST(Daemon, ShuttingDownGivesEveryOutputsGammaBack) {

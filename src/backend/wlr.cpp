@@ -87,6 +87,13 @@ auto WlrGammaControl::ready() -> event::Task<> {
     }
 }
 
+auto WlrGammaControl::settled() -> event::Task<> {
+    // One roundtrip for new controls' sizes, which send their ramps, and one
+    // for the compositor to take those.
+    co_await connection_->roundtrip();
+    co_await connection_->roundtrip();
+}
+
 auto WlrGammaControl::apply(const Look& look) -> void {
     look_ = look;
     for (const auto& output : outputs_) {

@@ -67,20 +67,16 @@ struct World {
 };
 
 // Two roundtrips: one for requests, one for the requests their events
-// cause (a gamma control's size causes an upload).
+// cause, such as a new output's gamma control.
 auto settle(wayland::Connection& connection) -> event::Task<> {
     co_await connection.roundtrip();
     co_await connection.roundtrip();
 }
 
-auto apply_and_settle(
-    wayland::Connection& connection,
-    backend::WlrGammaControl& gamma,
-    backend::Look look
-) -> event::Task<> {
+auto apply_and_settle(backend::WlrGammaControl& gamma, backend::Look look) -> event::Task<> {
     co_await gamma.ready();
     gamma.apply(look);
-    co_await settle(connection);
+    co_await gamma.settled();
 }
 
 auto names(const std::vector<test::Upload>& uploads) -> std::vector<std::string> {
@@ -108,7 +104,7 @@ TEST(WlrGammaControl, UploadsRedGreenBlueRampsTheCompositorCanRead) {
         World world{"DP-1", "HDMI-A-1"};
         world.compositor.read_uploads_like(style);
         backend::WlrGammaControl gamma(world.connection);
-        world.run(apply_and_settle(world.connection, gamma, warm));
+        world.run(apply_and_settle(gamma, warm));
 
         const auto& uploads = world.compositor.uploads();
         EXPECT_EQ(names(uploads), (std::vector<std::string>{"DP-1", "HDMI-A-1"}));
@@ -124,21 +120,18 @@ TEST(WlrGammaControl, UploadsRedGreenBlueRampsTheCompositorCanRead) {
     }
 }
 
-auto apply_twice_then_settle(
-    wayland::Connection& connection,
-    backend::WlrGammaControl& gamma
-) -> event::Task<> {
+auto apply_twice_then_settle(backend::WlrGammaControl& gamma) -> event::Task<> {
     co_await gamma.ready();
     // Both before the gamma sizes arrive.
     gamma.apply(warm);
     gamma.apply(neutral);
-    co_await settle(connection);
+    co_await gamma.settled();
 }
 
 TEST(WlrGammaControl, AnOutputGetsTheLatestLookOnceItsSizeArrives) {
     World world{"DP-1"};
     backend::WlrGammaControl gamma(world.connection);
-    world.run(apply_twice_then_settle(world.connection, gamma));
+    world.run(apply_twice_then_settle(gamma));
 
     const auto& uploads = world.compositor.uploads();
     ASSERT_EQ(uploads.size(), 1u);
@@ -153,7 +146,7 @@ auto hotplug(
     backend::WlrGammaControl& gamma,
     std::uint32_t first
 ) -> event::Task<> {
-    co_await apply_and_settle(connection, gamma, warm);
+    co_await apply_and_settle(gamma, warm);
     compositor.add_output({.name = "HDMI-A-1", .gamma_size = 4});
     // Globals, then the output's events, then the control's size.
     co_await settle(connection);
@@ -177,18 +170,17 @@ TEST(WlrGammaControl, FollowsOutputsAsTheyComeAndGo) {
 }
 
 auto toggle_identity(
-    wayland::Connection& connection,
     test::Compositor& compositor,
     backend::WlrGammaControl& gamma,
     std::vector<int>& controls
 ) -> event::Task<> {
-    co_await apply_and_settle(connection, gamma, warm);
+    co_await apply_and_settle(gamma, warm);
     controls.push_back(compositor.gamma_controls());
     gamma.apply(identity);
-    co_await settle(connection);
+    co_await gamma.settled();
     controls.push_back(compositor.gamma_controls());
     gamma.apply(warm);
-    co_await settle(connection);
+    co_await gamma.settled();
     controls.push_back(compositor.gamma_controls());
 }
 
@@ -196,7 +188,7 @@ TEST(WlrGammaControl, IdentityGivesControlBackAndATemperatureTakesItAgain) {
     World world{"DP-1", "HDMI-A-1"};
     backend::WlrGammaControl gamma(world.connection);
     std::vector<int> controls;
-    world.run(toggle_identity(world.connection, world.compositor, gamma, controls));
+    world.run(toggle_identity(world.compositor, gamma, controls));
 
     EXPECT_EQ(controls, (std::vector{2, 0, 2}));
     // Before identity and after it.
@@ -209,12 +201,12 @@ auto fail_then_change(
     backend::WlrGammaControl& gamma,
     std::vector<int>& controls
 ) -> event::Task<> {
-    co_await apply_and_settle(connection, gamma, warm);
+    co_await apply_and_settle(gamma, warm);
     compositor.fail_gamma_control("DP-1");
     co_await settle(connection);
     controls.push_back(compositor.gamma_controls());
     gamma.apply(neutral);
-    co_await settle(connection);
+    co_await gamma.settled();
     controls.push_back(compositor.gamma_controls());
 }
 
@@ -246,7 +238,7 @@ auto destroy_backend(
     std::optional<backend::WlrGammaControl>& gamma,
     std::vector<int>& controls
 ) -> event::Task<> {
-    co_await apply_and_settle(connection, *gamma, warm);
+    co_await apply_and_settle(*gamma, warm);
     controls.push_back(compositor.gamma_controls());
     gamma.reset();
     co_await connection.roundtrip();

@@ -213,6 +213,10 @@ auto operate(
         } else {
             log::info("started without a colour temperature; the outputs keep their gamma");
         }
+        co_await gamma->settled();
+        if (auto ready = services.ready(); !ready) {
+            co_yield ex::with_error(std::move(ready).error());
+        }
 
         // The bus comes last, so its name being there means mired works.
         ex::inplace_stop_source end_bus;
