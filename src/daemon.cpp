@@ -1,3 +1,7 @@
+module;
+
+#include <errno.h>
+
 module mired.daemon;
 
 import std;
@@ -173,6 +177,15 @@ auto then_leave_the_bus(event::Task<> shutdown, ex::inplace_stop_source& end_bus
     end_bus.request_stop();
 }
 
+// Whether `error` is the compositor closing the connection: it quit, which
+// is how a session normally ends, or it crashed. Either way the session is
+// over, and the outputs have the compositor's gamma again.
+auto compositor_left(const err::Error& error) -> bool {
+    const auto* lost = error.as<wayland::ConnectionLost>();
+    return lost != nullptr
+           && (lost->code == err::Errno{EPIPE} || lost->code == err::Errno{ECONNRESET});
+}
+
 auto starting_look(const Settings& settings) -> backend::Look {
     if (!settings.temperature) {
         return {};
@@ -241,7 +254,11 @@ auto run(Settings settings, Services services, event::Task<> shutdown) -> event:
         )
     );
     if (!outcome) {
-        co_yield ex::with_error(std::move(outcome).error());
+        if (compositor_left(outcome.error())) {
+            log::info("the compositor closed the connection; stopping");
+        } else {
+            co_yield ex::with_error(std::move(outcome).error());
+        }
     }
 }
 

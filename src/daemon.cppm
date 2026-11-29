@@ -59,11 +59,15 @@ struct Services {
 // without the bus while there's none, and reconnects when the connection is
 // lost.
 //
+// It also ends, successfully, when the compositor closes the connection, as
+// it does when the session ends.
+//
 // Fails if the compositor lacks wlr-gamma-control
-// (backend::GammaControlUnsupported), if the Wayland connection fails, or if
-// another connection has the bus name (dbus::NameTaken). Stopping it ends it
-// without giving the gamma back first; the compositor restores it when the
-// connection closes anyway.
+// (backend::GammaControlUnsupported), if the Wayland connection fails any
+// other way, such as the compositor rejecting a request
+// (wayland::ProtocolError), or if another connection has the bus name
+// (dbus::NameTaken). Stopping it ends it without giving the gamma back
+// first; the compositor restores it when the connection closes anyway.
 auto run(Settings settings, Services services, event::Task<> shutdown) -> event::Task<>;
 
 // The exit status for an error that ended mired: 3 (LSB's "unimplemented

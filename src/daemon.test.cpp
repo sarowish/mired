@@ -177,15 +177,54 @@ auto hang_up(wayland::Connection& connection, test::Compositor& compositor) -> e
     co_await connection.roundtrip();
 }
 
-TEST(Daemon, FailsWithStatus1WhenTheCompositorHangsUp) {
+TEST(Daemon, StopsWhenTheCompositorHangsUp) {
     World world;
     const auto outcome = world.run(
         {.temperature = color::Temperature(3400)},
         hang_up(world.connection, world.compositor)
     );
+    EXPECT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+}
+
+// Lets mired shut down once the starting look is applied, but hangs up
+// first, so giving the gamma back finds the compositor gone: as when the
+// compositor quits just before mired is told to stop.
+auto shut_down_after_hanging_up(
+    wayland::Connection& connection,
+    test::Compositor& compositor
+) -> event::Task<> {
+    co_await connection.roundtrip();
+    co_await connection.roundtrip();
+    compositor.disconnect();
+}
+
+TEST(Daemon, StopsWhenTheCompositorIsGoneWhileShuttingDown) {
+    World world;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        shut_down_after_hanging_up(world.connection, world.compositor)
+    );
+    EXPECT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+}
+
+// Ends mired's connection with a protocol error.
+auto reject_a_request(
+    wayland::Connection& connection,
+    test::Compositor& compositor
+) -> event::Task<> {
+    co_await connection.roundtrip();
+    compositor.fail_last_output(7);
+    co_await connection.roundtrip();
+}
+
+TEST(Daemon, FailsWithStatus1WhenTheCompositorRejectsARequest) {
+    World world;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        reject_a_request(world.connection, world.compositor)
+    );
     ASSERT_FALSE(outcome.has_value());
-    EXPECT_TRUE(outcome.error().is<wayland::ConnectionLost>())
-        << std::format("{}", outcome.error());
+    EXPECT_TRUE(outcome.error().is<wayland::ProtocolError>()) << std::format("{}", outcome.error());
     EXPECT_EQ(daemon::exit_status(outcome.error()), 1);
 }
 
