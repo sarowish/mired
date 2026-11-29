@@ -1,0 +1,7 @@
+# Starts mired when a client calls it on the session bus and it isn't
+# running: through its systemd unit, or where there's no systemd, directly.
+# `xmake install` fills in mired's path.
+[D-BUS Service]
+Name=io.github.sarowish.Mired1
+Exec=@bindir@/mired
+SystemdService=mired.service

@@ -276,6 +276,20 @@ TEST(Daemon, FailsWithStatus1WhenTheCompositorRejectsARequest) {
     EXPECT_EQ(daemon::exit_status(outcome.error()), 1);
 }
 
+// The D-Bus activation file is named after the bus name, as the bus
+// expects, and starts mired for that name.
+TEST(Daemon, TheActivationFileIsForItsBusName) {
+    std::ifstream file(std::format("{}/{}.service.in", MIRED_DIST_DIR, daemon::bus_name));
+    ASSERT_TRUE(file.is_open());
+    std::optional<std::string> name;
+    for (std::string line; std::getline(file, line);) {
+        if (line.starts_with("Name=")) {
+            name = line.substr(std::string_view("Name=").size());
+        }
+    }
+    EXPECT_EQ(name, std::optional<std::string>(daemon::bus_name));
+}
+
 TEST(Backoff, GrowsLikeGrpcsUpToTheLongestWait) {
     // gRPC's connection backoff: min(1 s × 1.6ⁿ, 120 s), in whole
     // milliseconds.

@@ -1,0 +1,46 @@
+# mired as a systemd user service. `xmake install` fills in mired's path.
+#
+#     systemctl --user enable --now mired
+#
+# It starts with no colour temperature, leaving the outputs alone until a
+# D-Bus client changes the look. For a starting temperature, override
+# ExecStart= with `systemctl --user edit mired`:
+#
+#     [Service]
+#     ExecStart=
+#     ExecStart=@bindir@/mired --temperature 4000
+
+[Unit]
+Description=Colour temperature daemon for Wayland outputs
+# Only within a graphical session, and stopped with it.
+PartOf=graphical-session.target
+After=graphical-session.target
+Requisite=graphical-session.target
+# A session that never imported WAYLAND_DISPLAY has nothing to connect to.
+ConditionEnvironment=WAYLAND_DISPLAY
+
+[Service]
+# Ready once mired is connected to the compositor and any starting
+# temperature has reached it; the bus comes later, if at all.
+Type=notify
+ExecStart=@bindir@/mired
+Slice=session.slice
+Restart=on-failure
+# Usage errors (2) and compositors without wlr-gamma-control (3) won't go
+# away on a restart.
+RestartPreventExitStatus=2 3
+
+# Sandboxing: mired needs only unix sockets (the compositor, the session
+# bus, the notification socket) and ordinary system calls.
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# io_uring, which @system-service allows, can create sockets without
+# socket(2), around RestrictAddressFamilies=.
+SystemCallFilter=~io_uring_setup io_uring_enter io_uring_register
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=graphical-session.target

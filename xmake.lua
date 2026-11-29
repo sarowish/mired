@@ -166,9 +166,64 @@ rule("wayland-protocol", function()
     end)
 end)
 
+-- Installing: `xmake install -o <dir>` puts mired in <dir>/bin, its
+-- systemd user unit in <dir>/lib/systemd/user and its D-Bus activation file
+-- in <dir>/share/dbus-1/services. Both files name the binary by its path.
+option("prefix", function()
+    set_showmenu(true)
+    set_description(
+        "Final install prefix, if `xmake install` puts mired in a staging directory first",
+        "Its service files name mired under it: `--prefix=/usr` with `xmake install -o $pkgdir/usr`"
+    )
+end)
+
+option("systemd-unit", function()
+    set_default(true)
+    set_showmenu(true)
+    set_description("Install the systemd user unit")
+end)
+
+option("systemd-user-unit-dir", function()
+    set_default("lib/systemd/user")
+    set_showmenu(true)
+    set_description(
+        "Where to install the systemd user unit: relative to the install directory, or absolute",
+        "systemd doesn't look in ~/.local/lib; for `-o ~/.local`, use share/systemd/user"
+    )
+end)
+
+-- The service files `xmake install` fills in from dist/: each template
+-- and where it goes.
+local function service_files(target)
+    local files = {
+        {
+            template = "dist/io.github.sarowish.Mired1.service.in",
+            installed = target:installdir(
+                "share",
+                "dbus-1",
+                "services",
+                "io.github.sarowish.Mired1.service"
+            ),
+        },
+    }
+    if get_config("systemd-unit") then
+        local dir = get_config("systemd-user-unit-dir")
+        table.insert(files, {
+            template = "dist/mired.service.in",
+            installed = path.join(
+                path.is_absolute(dir) and dir or target:installdir(dir),
+                "mired.service"
+            ),
+        })
+    end
+    return files
+end
+
 -- Every module of mired; the executable and the tests link against it.
+-- Only the executable is installed.
 target("mired-lib", function()
     set_kind("static")
+    set_default(false)
     set_basename("mired")
     add_rules("wayland-protocol")
     add_files("src/*.cppm", { public = true })
@@ -247,6 +302,33 @@ target("mired", function()
             io.writefile(header, text)
         end
     end)
+
+    -- The service files, with this binary's path in place of @bindir@: where
+    -- it's installed, or under $(prefix) if that's set.
+    after_install(function(target)
+        local bindir = target:bindir()
+        local prefix = get_config("prefix")
+        if prefix and prefix ~= "" then
+            bindir = path.join(prefix, path.relative(bindir, target:installdir()))
+        end
+        for _, file in ipairs(service_files(target)) do
+            local template = path.join(os.projectdir(), file.template)
+            -- `%` is special in gsub's replacement.
+            local text = io.readfile(template):gsub("@bindir@", (bindir:gsub("%%", "%%%%")))
+            os.mkdir(path.directory(file.installed))
+            io.writefile(file.installed, text)
+            print(
+                "installing %s to %s",
+                path.filename(file.installed),
+                path.directory(file.installed)
+            )
+        end
+    end)
+    after_uninstall(function(target)
+        for _, file in ipairs(service_files(target)) do
+            os.tryrm(file.installed)
+        end
+    end)
 end)
 
 -- Unit tests live next to their module as `src/<name>.test.cpp`.
@@ -259,6 +341,8 @@ target("mired-test", function()
     add_files("tests/*.cppm", "tests/*.cpp")
     -- For `#include "dbus/sd-bus.h"` from tests/.
     add_includedirs("src")
+    -- For tests that read the service files' templates.
+    add_defines('MIRED_DIST_DIR="$(projectdir)/dist"')
     add_packages("pkgconfig::gtest_main", "pkgconfig::wayland-server")
     -- A test that never finishes fails the run instead of stalling it.
     add_tests("default", { run_timeout = 60000 })
@@ -465,7 +549,7 @@ task("verify", function()
     set_category("plugin")
     set_menu({
         usage = "xmake verify",
-        description = "Check formatting, then build and test every mode with warnings as errors.",
+        description = "Check formatting, build and test every mode with warnings as errors, and check the systemd unit.",
         options = {},
     })
     on_run(function()
@@ -474,12 +558,14 @@ task("verify", function()
 
         os.execv(xmake, { "fmt", "--check" }, { curdir = projectdir })
 
+        local opts = {}
         for _, mode in ipairs({ "debug", "release" }) do
             local dir = path.join(projectdir, "build", "verify", mode)
             local opt = {
                 curdir = projectdir,
                 envs = { XMAKE_CONFIGDIR = dir, XMAKE_TMPDIR = path.join(dir, "tmp") },
             }
+            opts[mode] = opt
             os.execv(
                 xmake,
                 { "config", "--yes", "--mode=" .. mode, "--werror=y", "--builddir=" .. dir },
@@ -489,6 +575,76 @@ task("verify", function()
             if mode == "debug" then
                 os.execv(xmake, { "test" }, opt)
             end
+        end
+
+        -- The systemd unit, as the release build installs it.
+        import("lib.detect.find_program")
+        local installdir = path.join(projectdir, "build", "verify", "install")
+        os.tryrm(installdir)
+        os.execv(xmake, { "install", "--yes", "--installdir=" .. installdir }, opts.release)
+        local unit = path.join(installdir, "lib", "systemd", "user", "mired.service")
+
+        -- systemd checks it. A key it doesn't know, such as a misspelled
+        -- sandboxing setting, only gets a warning, so any output fails.
+        local analyze = find_program("systemd-analyze")
+        if analyze then
+            local output = os.tmpfile()
+            local status = os.execv(
+                analyze,
+                { "--user", "verify", unit },
+                { try = true, stdout = output, stderr = output }
+            )
+            local text = io.readfile(output):trim()
+            os.rm(output)
+            if status ~= 0 or text ~= "" then
+                raise("systemd-analyze found problems in the unit:\n%s", text)
+            end
+        else
+            cprint("${yellow}skipped:${clear} checking the systemd unit, without systemd-analyze")
+        end
+
+        -- The debug tests run again under the unit's sandbox, so a system
+        -- call it blocks fails a test here rather than mired on someone's
+        -- machine. The settings come from the unit itself, all but those
+        -- about running it as a service. LeakSanitizer stops the process
+        -- with ptrace, which the sandbox blocks; the run above checked for
+        -- leaks.
+        local systemd_run = find_program("systemd-run")
+        local runtime = os.getenv("XDG_RUNTIME_DIR")
+        if systemd_run and runtime and os.exists(path.join(runtime, "systemd", "private")) then
+            local service_only = {
+                Type = true,
+                ExecStart = true,
+                Slice = true,
+                Restart = true,
+                RestartPreventExitStatus = true,
+            }
+            local args = {
+                "--user",
+                "--wait",
+                "--pipe",
+                "--quiet",
+                "--property=WorkingDirectory=" .. projectdir,
+                "--setenv=ASAN_OPTIONS=detect_leaks=0",
+            }
+            local section
+            for line in io.readfile(unit):gmatch("([^\n]*)\n") do
+                section = line:match("^%[(.+)%]$") or section
+                local key = line:match("^(%w+)=")
+                if section == "Service" and key and not service_only[key] then
+                    table.insert(args, "--property=" .. line)
+                end
+            end
+            local tests = os.files(
+                path.join(projectdir, "build", "verify", "debug", "*", "*", "debug", "mired-test")
+            )
+            table.insert(args, tests[1])
+            table.insert(args, "--gtest_brief=1")
+            os.execv(systemd_run, args)
+        else
+            cprint(
+                "${yellow}skipped:${clear} running the tests under the unit's sandbox, without systemd-run and a user manager"
+            )
         end
     end)
 end)
