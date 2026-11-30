@@ -4,6 +4,15 @@ import std;
 
 namespace mired::color {
 
+auto mix(Temperature from, Temperature to, double t) -> Temperature {
+    const auto mired = [](Temperature temperature) {
+        return 1e6 / static_cast<double>(temperature.kelvin());
+    };
+    const double between = mired(from) + (mired(to) - mired(from)) * t;
+    // Between two supported temperatures, so supported too.
+    return *Temperature::from_kelvin(static_cast<std::uint32_t>(std::lround(1e6 / between)));
+}
+
 auto ramp(Rgb white, std::size_t size) -> Ramp {
     Ramp ramp(size);
     const std::array<std::pair<double, std::span<std::uint16_t>>, 3> channels{{

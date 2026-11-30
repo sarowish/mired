@@ -21,17 +21,18 @@
 //
 //         [[=dbus::method,
 //           =dbus::returns("temperature")]]
-//         auto adjust_temperature(std::int32_t delta) -> err::Result<std::uint32_t>;
+//         auto adjust_temperature(std::int32_t delta, std::int32_t duration_ms)
+//             -> err::Result<std::uint32_t>;
 //     };
 //
 //     auto object = dbus::Object<Control>::add(*bus, "/io/github/sarowish/Mired1", control);
 //
 // Names go from snake_case to D-Bus's CamelCase: the property Temperature,
 // the method AdjustTemperature. Parameters keep theirs, and dbus::returns
-// names what a method returns: AdjustTemperature(i delta) -> (u temperature),
-// as introspection shows it (except with basu, which has no names). A
-// failing setter or
-// method answers with the error <interface>.Error.<variant name>, such as
+// names what a method returns: AdjustTemperature(i delta, i duration_ms) ->
+// (u temperature), as introspection shows it (except with basu, which has
+// no names). A failing setter or method answers with the error
+// <interface>.Error.<variant name>, such as
 // io.github.sarowish.Mired1.Error.TemperatureOutOfRange, and the error's text
 // as its message.
 //

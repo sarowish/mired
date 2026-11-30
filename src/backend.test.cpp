@@ -205,31 +205,61 @@ auto fail_then_change(
     compositor.fail_gamma_control("DP-1");
     co_await settle(connection);
     controls.push_back(compositor.gamma_controls());
+    // Another look, as a transition's next frame would be.
     gamma.apply(neutral);
+    co_await gamma.settled();
+    controls.push_back(compositor.gamma_controls());
+    gamma.reacquire_lost();
     co_await gamma.settled();
     controls.push_back(compositor.gamma_controls());
 }
 
-TEST(WlrGammaControl, AFailedOutputWaitsForTheNextChange) {
+TEST(WlrGammaControl, ALostOutputWaitsUntilAskedToReacquireIt) {
     World world{"DP-1", "HDMI-A-1"};
     backend::WlrGammaControl gamma(world.connection);
     std::vector<int> controls;
     const log::Capture capture;
     world.run(fail_then_change(world.connection, world.compositor, gamma, controls));
 
-    // The failed control is let go and only taken again by the change.
-    EXPECT_EQ(controls, (std::vector{1, 2}));
+    // The failed control is let go, and apply() doesn't take it again:
+    // applying every frame of a transition would retry it every frame.
+    EXPECT_EQ(controls, (std::vector{1, 1, 2}));
     ASSERT_EQ(capture.records().size(), 1u);
     EXPECT_EQ(capture.records()[0].level, log::Level::warning);
-    // Warm on both, then neutral on both.
+    // Warm on both, then neutral on HDMI-A-1, then on DP-1 once it's back.
     const auto& uploads = world.compositor.uploads();
     ASSERT_EQ(uploads.size(), 4u);
-    EXPECT_EQ(
-        names({uploads.begin() + 2, uploads.end()}),
-        (std::vector<std::string>{"DP-1", "HDMI-A-1"})
-    );
+    EXPECT_EQ(uploads[2].output, "HDMI-A-1");
+    EXPECT_EQ(uploads[3].output, "DP-1");
     EXPECT_EQ(uploads[2].blue, straight);
     EXPECT_EQ(uploads[3].blue, straight);
+}
+
+// Applies `warm` twice: the first time the sizes are still on their way,
+// so the second is the one whose ramps the outputs share.
+auto apply_once_sized(backend::WlrGammaControl& gamma) -> event::Task<> {
+    co_await apply_and_settle(gamma, warm);
+    gamma.apply(warm);
+    co_await gamma.settled();
+}
+
+TEST(WlrGammaControl, EachOutputGetsARampOfItsOwnSize) {
+    World world{};
+    world.compositor.add_output({.name = "DP-1", .gamma_size = 4});
+    world.compositor.add_output({.name = "HDMI-A-1", .gamma_size = 8});
+    world.compositor.add_output({.name = "DP-2", .gamma_size = 4});
+    backend::WlrGammaControl gamma(world.connection);
+    world.run(apply_once_sized(gamma));
+
+    const auto& uploads = world.compositor.uploads();
+    ASSERT_EQ(uploads.size(), 6u);
+    for (const auto& upload : uploads | std::views::drop(3)) {
+        const auto size = upload.output == "HDMI-A-1" ? 8u : 4u;
+        const auto expected = color::ramp(color::white_point(warm.temperature), size);
+        EXPECT_TRUE(std::ranges::equal(upload.red, expected.red())) << upload.output;
+        EXPECT_TRUE(std::ranges::equal(upload.green, expected.green())) << upload.output;
+        EXPECT_TRUE(std::ranges::equal(upload.blue, expected.blue())) << upload.output;
+    }
 }
 
 auto destroy_backend(

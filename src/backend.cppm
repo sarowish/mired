@@ -1,9 +1,11 @@
 // Putting a look on the compositor's outputs.
 //
 // A backend takes the look the daemon wants and keeps every output showing
-// it: those there now, those that appear later, and those it has to
-// re-acquire. What happens to a single output is the backend's to log and
-// to retry on the next change, so apply() reports nothing.
+// it: those there now and those that appear later. apply() can come as often
+// as a transition's frames. An output that loses its control, to another
+// client or to a failed upload, is logged and left alone until
+// reacquire_lost() asks, which the daemon does once per change, so apply()
+// reports nothing and never retries.
 //
 //     backend::WlrGammaControl backend(connection);
 //     co_await backend.ready();
@@ -27,9 +29,14 @@ struct Look {
     auto operator==(const Look&) const -> bool = default;
 };
 
-// Puts a Look on every output, now and as outputs come and go.
+// Puts a Look on every output, now and as outputs come and go, takes back
+// lost outputs when asked, and says when the compositor has caught up.
 template <typename T>
-concept Backend = requires(T& backend, const Look& look) { backend.apply(look); };
+concept Backend = requires(T& backend, const Look& look) {
+    backend.apply(look);
+    backend.reacquire_lost();
+    { backend.settled() } -> std::same_as<event::Task<>>;
+};
 
 struct [[=err::display("the compositor doesn't support wlr-gamma-control-unstable-v1")]]
 GammaControlUnsupported {};
@@ -50,7 +57,12 @@ public:
     // has to be running.
     auto ready() -> event::Task<>;
 
+    // Shows `look` on every output it can: takes the control of outputs that
+    // need one, except lost ones, and gives back every control for identity.
     auto apply(const Look& look) -> void;
+
+    // Tries once more to take the control of each output that lost it.
+    auto reacquire_lost() -> void;
 
     // Completes once the compositor has every ramp apply() has asked for so
     // far. A new gamma control sends its ramps only when the compositor has
@@ -69,7 +81,7 @@ private:
     struct Output;
 
     auto acquire(Output& output) -> void;
-    auto upload(Output& output) -> void;
+    auto upload(Output& output, const color::Ramp& ramp) -> void;
 
     wayland::Connection* connection_;
     Look look_;

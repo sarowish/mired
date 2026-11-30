@@ -177,6 +177,77 @@ TEST(Parse, InvalidValuesKeepTheConversionsError) {
     );
 }
 
+struct Timing {
+    [[=cli::help("Wait this long")]]
+    std::optional<std::chrono::milliseconds> wait;
+};
+
+auto wait_for(std::string_view value) -> err::Result<std::optional<std::chrono::milliseconds>> {
+    const std::array<std::string_view, 2> args{"--wait", value};
+    auto parsed = cli::parse<Timing>(args);
+    if (!parsed) {
+        return std::unexpected(std::move(parsed).error());
+    }
+    return parsed->options.wait;
+}
+
+TEST(Parse, DurationsTakeMillisecondsOrSeconds) {
+    using std::chrono::milliseconds;
+    const std::array<std::pair<std::string_view, milliseconds>, 8> cases{{
+        {"500ms", milliseconds(500)},
+        {"2s", milliseconds(2000)},
+        {"1.5s", milliseconds(1500)},
+        {"0.25s", milliseconds(250)},
+        // Zeros past the last millisecond say nothing finer.
+        {"1.500s", milliseconds(1500)},
+        {"3.0ms", milliseconds(3)},
+        {"0", milliseconds(0)},
+        // The longest a D-Bus duration can be.
+        {"2147483.647s", milliseconds(2'147'483'647)},
+    }};
+    for (const auto& [text, expected] : cases) {
+        const auto parsed = wait_for(text);
+        ASSERT_TRUE(parsed.has_value()) << text << ": " << std::format("{}", parsed.error());
+        EXPECT_EQ(*parsed, std::optional(expected)) << text;
+    }
+}
+
+TEST(Parse, DurationsNeedAUnitAndWholeMilliseconds) {
+    // A bare number could mean either unit; finer than a millisecond can't
+    // be kept; anything longer than INT32_MAX ms can't go over D-Bus.
+    for (const auto text :
+        {
+            "500",
+            "1.5",
+            ".5s",
+            "1.s",
+            "1.2345s",
+            "0.5ms",
+            "-1s",
+            "+1s",
+            "1 s",
+            "1min",
+            "1S",
+            "ms",
+            "",
+            "2147483648ms",
+            "2147484s",
+            "99999999999999999999s",
+        })
+    {
+        const auto parsed = wait_for(text);
+        ASSERT_FALSE(parsed.has_value()) << text;
+        EXPECT_EQ(
+            std::format("{}", parsed.error()),
+            std::format(
+                "invalid value \"{}\" for --wait: expected a duration such as 500ms, 1.5s or 0, up "
+                "to 2147483647ms",
+                text
+            )
+        );
+    }
+}
+
 TEST(Help, ListsEveryFlagInAlignedColumns) {
     EXPECT_EQ(
         cli::help_text<Options>("mired"),
@@ -271,7 +342,7 @@ static_assert(cli::check_options<BuiltIn>() == "version is a built-in flag");
 static_assert(cli::check_options<WrongType>() == "count must be a bool or a std::optional");
 static_assert(
     cli::check_options<NeedsParseWith>()
-    == "temperature needs cli::parse_with: its value isn't an integer or a string"
+    == "temperature needs cli::parse_with: its value isn't an integer, a string or a duration"
 );
 static_assert(
     cli::check_options<ParseWithWrongResult>()
@@ -279,7 +350,7 @@ static_assert(
 );
 static_assert(
     cli::check_options<ParseWithWrongArgument>()
-    == "temperature: cli::parse_with's function must take an integer or a string"
+    == "temperature: cli::parse_with's function must take an integer, a string or a duration"
 );
 static_assert(
     cli::check_options<SwitchWithValueName>() == "verbose is a switch, so it takes no value"

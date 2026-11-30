@@ -11,6 +11,7 @@ import mired.dbus;
 import mired.err;
 import mired.event;
 import mired.log;
+import mired.transition;
 import mired.wayland;
 
 namespace mired::daemon {
@@ -18,48 +19,85 @@ namespace mired::daemon {
 namespace {
 
 // The look, as D-Bus clients see and change it. Every change goes to the
-// backend.
+// driver, which moves the outputs to it in a transition.
 class [[=dbus::interface(bus_name)]]
 Control {
 public:
-    // Applies `look`.
-    Control(backend::WlrGammaControl& backend, backend::Look look)
-            : backend_(&backend), look_(look) {
-        backend_->apply(look_);
+    // Starts moving the outputs to `look`, over `transition`, the duration
+    // changes take unless a client says otherwise.
+    Control(transition::Driver& driver, backend::Look look, std::chrono::milliseconds transition)
+            : driver_(&driver), look_(look), transition_(transition) {
+        driver_->request(look_, transition_);
     }
 
     // The requested temperature, in kelvins, kept while Identity is on.
+    // Reads the target, not what a transition shows on the way.
     [[=dbus::property]]
     auto temperature() const -> std::uint32_t {
         return look_.temperature.kelvin();
     }
 
-    // Also turns Identity off. Fails with color::TemperatureOutOfRange.
+    // As ApplyTemperature over the default duration.
     auto set_temperature(std::uint32_t kelvin) -> err::Result<void> {
-        auto temperature = color::Temperature::from_kelvin(kelvin);
-        if (!temperature) {
-            return std::unexpected(std::move(temperature).error());
-        }
-        change({.identity = false, .temperature = *temperature});
-        return {};
+        return apply_temperature(kelvin, -1);
     }
 
-    // Whether the outputs have the compositor's own gamma.
+    // Whether the outputs have, or are on their way back to, the
+    // compositor's own gamma.
     [[=dbus::property]]
     auto identity() const -> bool {
         return look_.identity;
     }
 
+    // As ApplyIdentity over the default duration.
     auto set_identity(bool value) -> err::Result<void> {
-        change({.identity = value, .temperature = look_.temperature});
+        return apply_identity(value, -1);
+    }
+
+    // Sets the temperature and turns Identity off, over `duration_ms`
+    // milliseconds: -1 for mired's default, 0 at once, as a dragged slider
+    // wants. Fails with color::TemperatureOutOfRange or
+    // transition::InvalidDuration, changing nothing.
+    [[=dbus::method]]
+    auto apply_temperature(std::uint32_t kelvin, std::int32_t duration_ms) -> err::Result<void> {
+        auto temperature = color::Temperature::from_kelvin(kelvin);
+        if (!temperature) {
+            return std::unexpected(std::move(temperature).error());
+        }
+        const auto duration = duration_of(duration_ms);
+        if (!duration) {
+            return std::unexpected(duration.error());
+        }
+        change({.identity = false, .temperature = *temperature}, *duration);
         return {};
     }
 
-    // Moves the temperature by `delta` kelvins, as far as the supported
-    // range allows, turns Identity off, and returns the new temperature.
+    // Turns Identity on or off over `duration_ms`, as for ApplyTemperature.
+    [[=dbus::method]]
+    auto apply_identity(bool identity, std::int32_t duration_ms) -> err::Result<void> {
+        const auto duration = duration_of(duration_ms);
+        if (!duration) {
+            return std::unexpected(duration.error());
+        }
+        change({.identity = identity, .temperature = look_.temperature}, *duration);
+        return {};
+    }
+
+    // Moves the requested temperature by `delta` kelvins, as far as the
+    // supported range allows, turns Identity off, and returns the new
+    // temperature. The duration is as for ApplyTemperature. Adjusting the
+    // requested temperature, not what a transition shows, lets quick steps
+    // add up.
     [[=dbus::method,
       =dbus::returns("temperature")]]
-    auto adjust_temperature(std::int32_t delta) -> std::uint32_t {
+    auto adjust_temperature(
+        std::int32_t delta,
+        std::int32_t duration_ms
+    ) -> err::Result<std::uint32_t> {
+        const auto duration = duration_of(duration_ms);
+        if (!duration) {
+            return std::unexpected(duration.error());
+        }
         const auto target = std::clamp<std::int64_t>(
             std::int64_t{look_.temperature.kelvin()} + delta,
             color::Temperature::min_kelvin,
@@ -68,25 +106,40 @@ public:
         // In range, so it can't fail.
         const auto temperature =
             color::Temperature::from_kelvin(static_cast<std::uint32_t>(target));
-        change({.identity = false, .temperature = *temperature});
+        change({.identity = false, .temperature = *temperature}, *duration);
         return look_.temperature.kelvin();
     }
 
 private:
-    auto change(backend::Look look) -> void {
-        if (look == look_) {
-            return;
+    auto duration_of(std::int32_t milliseconds) const -> err::Result<std::chrono::milliseconds> {
+        if (milliseconds == -1) {
+            return transition_;
         }
-        look_ = look;
-        log::debug(
-            {{"identity", look_.identity}, {"kelvin", look_.temperature.kelvin()}},
-            "changed the look"
-        );
-        backend_->apply(look_);
+        if (milliseconds < -1) {
+            return err::fail(transition::InvalidDuration{.duration_ms = milliseconds});
+        }
+        return std::chrono::milliseconds(milliseconds);
     }
 
-    backend::WlrGammaControl* backend_;
+    // Every request goes to the driver, even for the look already
+    // requested, which decides what it changes: it may take back lost
+    // outputs, or end a transition sooner.
+    auto change(backend::Look look, std::chrono::milliseconds duration) -> void {
+        if (look != look_) {
+            log::debug(
+                {{"identity", look.identity},
+                    {"kelvin", look.temperature.kelvin()},
+                    {"transition_ms", duration.count()}},
+                "changed the look"
+            );
+        }
+        look_ = look;
+        driver_->request(look_, duration);
+    }
+
+    transition::Driver* driver_;
     backend::Look look_;
+    std::chrono::milliseconds transition_;
 };
 
 struct Forward {
@@ -193,6 +246,48 @@ auto starting_look(const Settings& settings) -> backend::Look {
     return {.identity = false, .temperature = *settings.temperature};
 }
 
+// Starts the transition to the starting look, says mired is ready once its
+// first frame has reached the compositor, and serves the look on the bus
+// until `shutdown` completes; then ends the driver's run.
+auto serve(
+    Settings settings,
+    Services services,
+    event::Task<> shutdown,
+    backend::WlrGammaControl& gamma,
+    transition::Driver& driver,
+    ex::inplace_stop_source& end_transitions
+) -> event::Task<> {
+    Control control(driver, starting_look(settings), settings.transition);
+    if (settings.temperature) {
+        log::info(
+            {{"kelvin", settings.temperature->kelvin()},
+                {"transition_ms", settings.transition.count()}},
+            "moving to the starting colour temperature"
+        );
+    } else {
+        log::info("started without a colour temperature; the outputs keep their gamma");
+    }
+    // The first frame went out with the request, so this is the
+    // transition under way, with every output's control taken.
+    co_await gamma.settled();
+    if (auto ready = services.ready(); !ready) {
+        co_yield ex::with_error(std::move(ready).error());
+    }
+
+    // The bus comes last, so its name being there means mired works.
+    ex::inplace_stop_source end_bus;
+    auto served = co_await event::into_result(
+        ex::when_all(
+            until_ended(stay_on_the_bus(services, control), end_bus),
+            then_leave_the_bus(std::move(shutdown), end_bus)
+        )
+    );
+    if (!served) {
+        co_yield ex::with_error(std::move(served).error());
+    }
+    end_transitions.request_stop();
+}
+
 auto operate(
     Settings settings,
     Services services,
@@ -204,26 +299,13 @@ auto operate(
         co_yield ex::with_error(std::move(ready).error());
     }
     {
-        Control control(*gamma, starting_look(settings));
-        if (settings.temperature) {
-            log::info(
-                {{"kelvin", settings.temperature->kelvin()}},
-                "applied the starting colour temperature"
-            );
-        } else {
-            log::info("started without a colour temperature; the outputs keep their gamma");
-        }
-        co_await gamma->settled();
-        if (auto ready = services.ready(); !ready) {
-            co_yield ex::with_error(std::move(ready).error());
-        }
-
-        // The bus comes last, so its name being there means mired works.
-        ex::inplace_stop_source end_bus;
+        transition::Driver driver(transition::Screen::of(*gamma));
+        ex::inplace_stop_source end_transitions;
+        // If either fails, when_all stops the other.
         auto served = co_await event::into_result(
             ex::when_all(
-                until_ended(stay_on_the_bus(services, control), end_bus),
-                then_leave_the_bus(std::move(shutdown), end_bus)
+                until_ended(driver.run(), end_transitions),
+                serve(settings, services, std::move(shutdown), *gamma, driver, end_transitions)
             )
         );
         if (!served) {

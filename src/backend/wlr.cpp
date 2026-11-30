@@ -30,6 +30,9 @@ struct WlrGammaControl::Output {
     wayland::Handle<zwlr_gamma_control_v1> control;
     // Entries per channel, once the compositor has said; 0 until then.
     std::uint32_t size = 0;
+    // The control was lost: another client took it, or an upload failed.
+    // apply() leaves the output alone until reacquire_lost().
+    bool lost = false;
     Events events{this};
 
     auto name() const -> std::string_view {
@@ -40,6 +43,12 @@ struct WlrGammaControl::Output {
     auto release() -> void {
         control.reset();
         size = 0;
+    }
+
+    // Lets the control go after losing it.
+    auto lose() -> void {
+        release();
+        lost = true;
     }
 };
 
@@ -96,16 +105,40 @@ auto WlrGammaControl::settled() -> event::Task<> {
 
 auto WlrGammaControl::apply(const Look& look) -> void {
     look_ = look;
+    // One ramp per gamma size, shared by the outputs of that size. Each is
+    // used before the next is added, which may move them.
+    std::vector<color::Ramp> ramps;
+    const auto ramp_of_size = [&](std::uint32_t size) -> const color::Ramp& {
+        const auto found = std::ranges::find(ramps, std::size_t{size}, &color::Ramp::size);
+        if (found != ramps.end()) {
+            return *found;
+        }
+        return ramps.emplace_back(color::ramp(color::white_point(look_.temperature), size));
+    };
     for (const auto& output : outputs_) {
         if (look_.identity) {
             output->release();
+        } else if (output->lost) {
+            continue;
         } else if (!output->control) {
             acquire(*output);
         } else if (output->size != 0) {
-            upload(*output);
+            upload(*output, ramp_of_size(output->size));
         }
         // Otherwise the size is still on its way, and look_ goes up once
         // it arrives.
+    }
+}
+
+auto WlrGammaControl::reacquire_lost() -> void {
+    for (const auto& output : outputs_) {
+        if (!output->lost) {
+            continue;
+        }
+        output->lost = false;
+        if (!look_.identity) {
+            acquire(*output);
+        }
     }
 }
 
@@ -121,15 +154,14 @@ auto WlrGammaControl::acquire(Output& output) -> void {
     wayland::listen(output.control.get(), output.events);
 }
 
-auto WlrGammaControl::upload(Output& output) -> void {
-    const auto ramp = color::ramp(color::white_point(look_.temperature), output.size);
+auto WlrGammaControl::upload(Output& output, const color::Ramp& ramp) -> void {
     auto fd = ramp_file(ramp.bytes());
     if (!fd) {
         log::warning(
             {{"output", output.name()}, {"error", fd.error()}},
             "can't set the output's gamma; trying again on the next change"
         );
-        output.release();
+        output.lose();
         return;
     }
     // libwayland duplicates the fd for the request, so ours can go now.
@@ -151,7 +183,8 @@ auto WlrGammaControl::OutputEvents::output_removed(wayland::Output& output) -> v
 
 auto WlrGammaControl::Output::Events::gamma_size(std::uint32_t size) -> void {
     output->size = size;
-    output->backend->upload(*output);
+    const auto& look = output->backend->look_;
+    output->backend->upload(*output, color::ramp(color::white_point(look.temperature), size));
 }
 
 // Another client took the output's gamma control, or the compositor took
@@ -161,7 +194,7 @@ auto WlrGammaControl::Output::Events::failed() -> void {
         {{"output", output->name()}},
         "lost the output's gamma control; trying again on the next change"
     );
-    output->release();
+    output->lose();
 }
 
 } // namespace mired::backend

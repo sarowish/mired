@@ -20,8 +20,8 @@ Requisite=graphical-session.target
 ConditionEnvironment=WAYLAND_DISPLAY
 
 [Service]
-# Ready once mired is connected to the compositor and any starting
-# temperature has reached it; the bus comes later, if at all.
+# Ready once mired is connected to the compositor and the transition to
+# any starting temperature has begun; the bus comes later, if at all.
 Type=notify
 ExecStart=@bindir@/mired
 Slice=session.slice

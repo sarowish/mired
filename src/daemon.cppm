@@ -22,10 +22,16 @@ inline constexpr const char* bus_name = "io.github.sarowish.Mired1";
 // Where its object is.
 inline constexpr const char* object_path = "/io/github/sarowish/Mired1";
 
+// How long changes take unless a client says otherwise.
+inline constexpr std::chrono::milliseconds default_transition{1000};
+
 // What mired is started with.
 struct Settings {
     // Without one, the outputs keep the compositor's own gamma.
-    std::optional<color::Temperature> temperature;
+    std::optional<color::Temperature> temperature = {};
+    // How long changes take, the starting temperature's included, unless a
+    // client says otherwise; 0 for at once.
+    std::chrono::milliseconds transition = default_transition;
 };
 
 // How long to wait before each attempt to reach the session bus again:
@@ -53,18 +59,20 @@ struct Services {
     Backoff backoff = {};
 };
 
-// Applies the starting look and keeps it on every output, as outputs come
-// and go, until `shutdown` completes. Then it gives every output's gamma
-// back and waits until the compositor has restored it.
+// Moves the outputs from the compositor's gamma to the starting look in a
+// transition, and keeps the look on every output, as outputs come and go,
+// until `shutdown` completes. Then it gives every output's gamma back and
+// waits until the compositor has restored it.
 //
-// It's ready once the compositor has the starting look, or, without one,
-// once it's known to have wlr-gamma-control; then it calls
+// It's ready once the transition to the starting look has begun, its first
+// frame with the compositor, or, without a starting look, once the
+// compositor is known to have wlr-gamma-control; then it calls
 // `services.ready`, before the bus, which mired doesn't need.
 //
-// Once the starting look is applied, it also puts its object on the
-// session bus and takes the name, so clients can change the look. It runs
-// without the bus while there's none, and reconnects when the connection is
-// lost.
+// Once ready, it also puts its object on the session bus and takes the
+// name, so clients can change the look, in transitions of their own. It
+// runs without the bus while there's none, and reconnects when the
+// connection is lost.
 //
 // It also ends, successfully, when the compositor closes the connection, as
 // it does when the session ends.

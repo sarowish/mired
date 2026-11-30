@@ -105,6 +105,17 @@ TEST(WhitePoint, ColoursOutsideTheGamutLoseTheirNegativeBlue) {
     EXPECT_EQ(white.blue, 0.0);
 }
 
+TEST(Mix, MovesEvenlyInMiredNotKelvin) {
+    // 2500 K and 6500 K are 400 and 153.85 mired; halfway is 276.92 mired,
+    // 3611.1 K, where kelvin would give 4500 K.
+    EXPECT_EQ(color::mix(at(2500), at(6500), 0.5), at(3611));
+    EXPECT_EQ(color::mix(at(6500), at(2500), 0.5), at(3611));
+    // A quarter of the way from 1000 mired to 40: 760 mired, 1315.8 K.
+    EXPECT_EQ(color::mix(at(1000), at(25'000), 0.25), at(1316));
+    EXPECT_EQ(color::mix(at(2500), at(6500), 0), at(2500));
+    EXPECT_EQ(color::mix(at(2500), at(6500), 1), at(6500));
+}
+
 TEST(Ramp, ChannelsAreLinesThroughTheEncodedWhitePoint) {
     // 0.5 ^ (1 / 2.2) × 65535 = 47823.51 and 0.25 ^ (1 / 2.2) × 65535 =
     // 34898.73; the middle entries are half of those, and 32767.5 rounds up.

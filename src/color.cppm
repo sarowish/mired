@@ -297,6 +297,12 @@ constexpr auto white_point(Temperature temperature) -> Rgb {
     };
 }
 
+// The temperature `t` of the way from `from` to `to`, in whole kelvins.
+// It moves evenly in mired (10⁶ / K) rather than in kelvin: an equal mired
+// step changes the colour about equally anywhere on the scale, while 100 K
+// near 1000 K changes it about fifty times more than near 15000 K.
+auto mix(Temperature from, Temperature to, double t) -> Temperature pre(0 <= t && t <= 1);
+
 class Ramp;
 
 // The ramp that shows `white` as the display's white on an output with

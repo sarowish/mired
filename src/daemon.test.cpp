@@ -36,6 +36,34 @@ auto make_loop() -> event::Loop {
     return std::move(*loop);
 }
 
+// For tests about where a change ends up rather than how it gets there.
+constexpr std::chrono::milliseconds instant{0};
+// Longer than any test runs, so a transition is still under way.
+constexpr std::chrono::milliseconds endless{60'000};
+
+// What a four-entry output gets for `kelvin`.
+auto ramp_for(std::uint32_t kelvin) -> color::Ramp {
+    return color::ramp(color::white_point(*color::Temperature::from_kelvin(kelvin)), 4);
+}
+
+auto shows(const test::Upload& upload, const color::Ramp& ramp) -> bool {
+    return std::ranges::equal(upload.red, ramp.red())
+           && std::ranges::equal(upload.green, ramp.green())
+           && std::ranges::equal(upload.blue, ramp.blue());
+}
+
+// The uploads `output` got, in order.
+auto uploads_to(
+    const std::vector<test::Upload>& uploads,
+    std::string_view output
+) -> std::vector<test::Upload> {
+    std::vector<test::Upload> found;
+    std::ranges::copy_if(uploads, std::back_inserter(found), [&](const test::Upload& upload) {
+        return upload.output == output;
+    });
+    return found;
+}
+
 // A compositor with two outputs, each with four-entry ramps, a connection
 // to it, and a session bus that mired can reach twice: each connection goes
 // to the next of two fake bus daemons.
@@ -127,7 +155,7 @@ TEST(Daemon, PutsTheStartingTemperatureOnEveryOutput) {
     World world;
     int controls = 0;
     const auto outcome = world.run(
-        {.temperature = color::Temperature(3400)},
+        {.temperature = color::Temperature(3400), .transition = instant},
         once_applied(world.connection, world.compositor, controls)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
@@ -159,21 +187,74 @@ TEST(Daemon, WithoutATemperatureTheOutputsKeepTheirGamma) {
     EXPECT_EQ(readied, 1);
 }
 
-TEST(Daemon, IsReadyOnceTheCompositorHasTheStartingLook) {
+TEST(Daemon, IsReadyOnceTheTransitionToTheStartingLookHasBegun) {
     World world;
-    std::vector<std::size_t> uploads_when_ready;
+    std::vector<std::vector<test::Upload>> uploads_when_ready;
     world.on_ready = [&] {
-        uploads_when_ready.push_back(world.compositor.uploads().size());
+        uploads_when_ready.push_back(world.compositor.uploads());
         return err::Result<void>{};
     };
     int controls = 0;
     const auto outcome = world.run(
-        {.temperature = color::Temperature(3400)},
+        {.temperature = color::Temperature(3400), .transition = endless},
         once_applied(world.connection, world.compositor, controls)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
-    // Once, with both outputs' ramps already there.
-    EXPECT_EQ(uploads_when_ready, std::vector<std::size_t>{2});
+    // Once, with both outputs' first frame already there: the compositor's
+    // own white, from which the transition starts. Waiting for the end
+    // would hold up whatever waits for mired.
+    ASSERT_EQ(uploads_when_ready.size(), 1u);
+    ASSERT_EQ(uploads_when_ready[0].size(), 2u);
+    for (const auto& upload : uploads_when_ready[0]) {
+        EXPECT_TRUE(shows(upload, ramp_for(6500))) << upload.output;
+    }
+}
+
+// Waits, a roundtrip at a time, until `done`, failing the test if `limit`
+// passes first.
+auto until(
+    wayland::Connection& connection,
+    std::function<bool()> done,
+    std::chrono::milliseconds limit = std::chrono::milliseconds(10'000)
+) -> event::Task<> {
+    const auto give_up = std::chrono::steady_clock::now() + limit;
+    while (!done() && std::chrono::steady_clock::now() < give_up) {
+        co_await event::sleep_until(
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(5)
+        );
+        co_await connection.roundtrip();
+    }
+    if (!done()) {
+        ADD_FAILURE() << "gave up waiting after " << limit;
+    }
+}
+
+auto until_both_show(World& world, std::uint32_t kelvin) -> event::Task<> {
+    co_await until(world.connection, [&world, kelvin] {
+        return std::ranges::all_of(std::array{"DP-1", "HDMI-A-1"}, [&](const char* output) {
+            const auto uploads = uploads_to(world.compositor.uploads(), output);
+            return !uploads.empty() && shows(uploads.back(), ramp_for(kelvin));
+        });
+    });
+}
+
+TEST(Daemon, TransitionsFromTheCompositorsGammaToTheStartingTemperature) {
+    World world;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = std::chrono::milliseconds(300)},
+        until_both_show(world, 3400)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    for (const auto* output : {"DP-1", "HDMI-A-1"}) {
+        const auto uploads = uploads_to(world.compositor.uploads(), output);
+        ASSERT_GE(uploads.size(), 3u) << output;
+        EXPECT_TRUE(shows(uploads.front(), ramp_for(6500))) << output;
+        // Every frame after, at least as warm as the one before: no more blue.
+        for (std::size_t i = 1; i < uploads.size(); ++i) {
+            EXPECT_LE(uploads[i].blue.back(), uploads[i - 1].blue.back()) << output << " " << i;
+        }
+        EXPECT_TRUE(shows(uploads.back(), ramp_for(3400))) << output;
+    }
 }
 
 TEST(Daemon, FailsWithStatus1WhenItCantSayItsReady) {
@@ -353,9 +434,13 @@ auto get(test::BusDaemon& bus, const char* property) -> event::Task<test::Value>
     co_return value.value_or(test::Value{});
 }
 
-auto adjust(test::BusDaemon& bus, std::int32_t delta) -> event::Task<std::uint32_t> {
+auto adjust(
+    test::BusDaemon& bus,
+    std::int32_t delta,
+    std::int32_t duration_ms = -1
+) -> event::Task<std::uint32_t> {
     auto message = control_call(bus, daemon::bus_name, "AdjustTemperature");
-    EXPECT_GE(sd_bus_message_append(message.get(), "i", delta), 0);
+    EXPECT_GE(sd_bus_message_append(message.get(), "ii", delta, duration_ms), 0);
     auto reply = co_await event::into_result(dbus::call(std::move(message)));
     if (!reply) {
         co_yield ex::with_error(std::move(reply).error());
@@ -363,6 +448,32 @@ auto adjust(test::BusDaemon& bus, std::int32_t delta) -> event::Task<std::uint32
     std::uint32_t kelvin = 0;
     EXPECT_GT(sd_bus_message_read(reply->get(), "u", &kelvin), 0);
     co_return kelvin;
+}
+
+auto apply_temperature(
+    test::BusDaemon& bus,
+    std::uint32_t kelvin,
+    std::int32_t duration_ms
+) -> event::Task<> {
+    auto message = control_call(bus, daemon::bus_name, "ApplyTemperature");
+    EXPECT_GE(sd_bus_message_append(message.get(), "ui", kelvin, duration_ms), 0);
+    auto reply = co_await event::into_result(dbus::call(std::move(message)));
+    if (!reply) {
+        co_yield ex::with_error(std::move(reply).error());
+    }
+}
+
+auto apply_identity(
+    test::BusDaemon& bus,
+    bool identity,
+    std::int32_t duration_ms
+) -> event::Task<> {
+    auto message = control_call(bus, daemon::bus_name, "ApplyIdentity");
+    EXPECT_GE(sd_bus_message_append(message.get(), "bi", identity, duration_ms), 0);
+    auto reply = co_await event::into_result(dbus::call(std::move(message)));
+    if (!reply) {
+        co_yield ex::with_error(std::move(reply).error());
+    }
 }
 
 // Two roundtrips: for the gamma controls a change takes, then the uploads
@@ -381,7 +492,7 @@ auto set_temperature(World& world) -> event::Task<> {
 
 TEST(Daemon, ATemperatureSetOverDBusReachesEveryOutput) {
     World world;
-    const auto outcome = world.run({}, set_temperature(world));
+    const auto outcome = world.run({.transition = instant}, set_temperature(world));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     const auto expected = color::ramp(color::white_point(color::Temperature(4000)), 4);
     const auto& uploads = world.compositor.uploads();
@@ -424,7 +535,13 @@ TEST(Daemon, AdjustTemperatureStopsAtTheSupportedRange) {
 auto turn_identity_on(World& world, int& controls, test::Value& temperature) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     co_await set(world.buses[0], "Identity", true);
-    co_await settle(world.connection);
+    // An instant change still waits for the next frame, if one went out
+    // less than a frame interval ago.
+    co_await until(
+        world.connection,
+        [&world] { return world.compositor.gamma_controls() == 0; },
+        std::chrono::milliseconds(1000)
+    );
     controls = world.compositor.gamma_controls();
     temperature = co_await get(world.buses[0], "Temperature");
 }
@@ -434,7 +551,7 @@ TEST(Daemon, IdentityGivesTheOutputsBackAndKeepsTheTemperature) {
     int controls = -1;
     test::Value temperature;
     const auto outcome = world.run(
-        {.temperature = color::Temperature(3400)},
+        {.temperature = color::Temperature(3400), .transition = instant},
         turn_identity_on(world, controls, temperature)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
@@ -472,6 +589,160 @@ TEST(Daemon, AnOutOfRangeTemperatureIsRefused) {
     ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
     EXPECT_EQ(failed->error, "io.github.sarowish.Mired1.Error.TemperatureOutOfRange");
     EXPECT_EQ(temperature, test::Value(std::uint32_t{3400}));
+}
+
+auto apply_with_duration(
+    World& world,
+    std::int32_t duration_ms,
+    std::optional<err::Error>& refusal,
+    test::Value& temperature
+) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    auto applied =
+        co_await event::into_result(apply_temperature(world.buses[0], 4000, duration_ms));
+    if (!applied) {
+        refusal = std::move(applied).error();
+    }
+    temperature = co_await get(world.buses[0], "Temperature");
+}
+
+TEST(Daemon, DurationsBelowMinus1AreRefused) {
+    World world;
+    std::optional<err::Error> refusal;
+    test::Value temperature;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        apply_with_duration(world, -2, refusal, temperature)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    ASSERT_TRUE(refusal.has_value());
+    const auto* failed = refusal->as<dbus::CallFailed>();
+    ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
+    EXPECT_EQ(failed->error, "io.github.sarowish.Mired1.Error.InvalidDuration");
+    EXPECT_EQ(temperature, test::Value(std::uint32_t{3400}));
+}
+
+auto apply_at_once_then_settle(World& world) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    co_await apply_temperature(world.buses[0], 4000, 0);
+    co_await settle(world.connection);
+}
+
+TEST(Daemon, ADurationOf0ChangesTheOutputsAtOnce) {
+    World world;
+    // With the default, they'd still be on their way.
+    const auto outcome = world.run({.transition = endless}, apply_at_once_then_settle(world));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    for (const auto* output : {"DP-1", "HDMI-A-1"}) {
+        const auto uploads = uploads_to(world.compositor.uploads(), output);
+        ASSERT_FALSE(uploads.empty()) << output;
+        EXPECT_TRUE(shows(uploads.back(), ramp_for(4000))) << output;
+    }
+}
+
+auto set_then_settle(World& world, std::vector<test::Upload>& uploads) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    co_await set(world.buses[0], "Temperature", std::uint32_t{4000});
+    co_await settle(world.connection);
+    uploads = world.compositor.uploads();
+}
+
+TEST(Daemon, WritingAPropertyTakesTheDefaultDuration) {
+    World world;
+    std::vector<test::Upload> uploads;
+    const auto outcome = world.run({.transition = endless}, set_then_settle(world, uploads));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    // The transition has only begun: from the compositor's own white.
+    ASSERT_EQ(uploads.size(), 2u);
+    for (const auto& upload : uploads) {
+        EXPECT_TRUE(shows(upload, ramp_for(6500))) << upload.output;
+    }
+}
+
+auto adjust_twice(World& world, std::vector<std::uint32_t>& answers) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    answers.push_back(co_await adjust(world.buses[0], -100));
+    answers.push_back(co_await adjust(world.buses[0], -100));
+}
+
+TEST(Daemon, AdjustmentsAddUpWhileTheOutputsAreStillOnTheirWay) {
+    World world;
+    std::vector<std::uint32_t> answers;
+    // The outputs are near 6500 K, still on their way to 3400 K.
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = endless},
+        adjust_twice(world, answers)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(answers, (std::vector<std::uint32_t>{3300, 3200}));
+}
+
+auto turn_identity_on_at_once(World& world, int& controls) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    co_await apply_identity(world.buses[0], true, 0);
+    // An instant change still waits for the next frame, if one went out
+    // less than a frame interval ago.
+    co_await until(
+        world.connection,
+        [&world] { return world.compositor.gamma_controls() == 0; },
+        std::chrono::milliseconds(1000)
+    );
+    controls = world.compositor.gamma_controls();
+}
+
+TEST(Daemon, ApplyIdentityCanGiveTheOutputsBackAtOnce) {
+    World world;
+    int controls = -1;
+    // A transition back would hold the outputs until it ends.
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = endless},
+        turn_identity_on_at_once(world, controls)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(controls, 0);
+}
+
+auto lose_then_turn_identity_on(World& world, std::size_t& to_dp1) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    world.compositor.fail_gamma_control("DP-1");
+    co_await settle(world.connection);
+    const auto before = uploads_to(world.compositor.uploads(), "DP-1").size();
+    co_await apply_identity(world.buses[0], true, 300);
+    co_await until(world.connection, [&world] { return world.compositor.gamma_controls() == 0; });
+    to_dp1 = uploads_to(world.compositor.uploads(), "DP-1").size() - before;
+}
+
+TEST(Daemon, TurningIdentityOnLeavesLostOutputsAlone) {
+    World world;
+    std::size_t to_dp1 = 0;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = instant},
+        lose_then_turn_identity_on(world, to_dp1)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    // Taking DP-1 back would show the warm look on it, only to move it to
+    // neutral and give it up again.
+    EXPECT_EQ(to_dp1, 0u);
+}
+
+auto lose_then_repeat(World& world, int& controls) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    world.compositor.fail_gamma_control("DP-1");
+    co_await settle(world.connection);
+    co_await set(world.buses[0], "Temperature", std::uint32_t{3400});
+    co_await settle(world.connection);
+    controls = world.compositor.gamma_controls();
+}
+
+TEST(Daemon, RequestingTheSameTemperatureAgainTakesBackALostOutput) {
+    World world;
+    int controls = -1;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = instant},
+        lose_then_repeat(world, controls)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(controls, 2);
 }
 
 auto lose_the_bus(World& world, test::Value& temperature) -> event::Task<> {
@@ -516,8 +787,10 @@ TEST(Daemon, RunsWithoutABusUntilOneAppears) {
     World world;
     world.unreachable = 3;
     std::size_t uploads = 0;
-    const auto outcome =
-        world.run({.temperature = color::Temperature(3400)}, wait_for_the_bus(world, uploads));
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = instant},
+        wait_for_the_bus(world, uploads)
+    );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     // The outputs had the temperature before the bus was there.
     EXPECT_EQ(uploads, 2u);

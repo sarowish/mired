@@ -40,6 +40,14 @@ Options {
       =cli::parse_with(&color::Temperature::from_kelvin)]]
     std::optional<color::Temperature> temperature;
 
+    // The default in the help is daemon::default_transition.
+    [[=cli::help(
+          "Take this long to change colours, such as 500ms or 1.5s, or 0 for at once "
+          "(default 1s)"
+      ),
+      =cli::value_name("duration")]]
+    std::optional<std::chrono::milliseconds> transition;
+
     [[=cli::short_name('v'),
       =cli::help("Log debug messages")]]
     bool verbose = false;
@@ -77,7 +85,10 @@ auto run(const Options& options) -> int {
     };
     const auto outcome = loop->run(
         daemon::run(
-            {.temperature = options.temperature},
+            {
+                .temperature = options.temperature,
+                .transition = options.transition.value_or(daemon::default_transition),
+            },
             {.wayland = *connection, .connect_bus = dbus::Bus::user, .ready = ready},
             first_signal(*signals)
         )

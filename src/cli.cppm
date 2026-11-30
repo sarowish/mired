@@ -21,6 +21,10 @@
 // `-vt4000`. A flag given twice keeps its last value, and `--` ends the
 // flags. `-h, --help` and `-V, --version` are built in, and end parsing
 // where they appear.
+//
+// Integers, strings and durations are read without cli::parse_with. A
+// duration, a std::chrono::milliseconds, is written with its unit: `500ms`,
+// `1.5s`, or a bare `0`.
 export module mired.cli;
 
 import std;
@@ -114,6 +118,11 @@ ExpectedInteger {
     std::string max;
 };
 
+struct [[=err::display("expected a duration such as 500ms, 1.5s or 0, up to {max_ms}ms")]]
+ExpectedDuration {
+    std::int32_t max_ms;
+};
+
 // What the command line asks for.
 enum class Action {
     run,
@@ -194,12 +203,21 @@ consteval auto is_optional(std::meta::info type) -> bool {
            && std::meta::template_of(type) == ^^std::optional;
 }
 
-// A type the parser reads by itself: an integer or a string.
+// An alias to reflect: std's is a using-declaration, which `^^` can't take.
+using Milliseconds = std::chrono::milliseconds;
+
+// A type the parser reads by itself: an integer, a string or a duration.
 consteval auto is_builtin(std::meta::info type) -> bool {
     const auto real = std::meta::dealias(type);
-    return real == std::meta::dealias(^^std::string)
+    return real == std::meta::dealias(^^std::string) || real == std::meta::dealias(^^Milliseconds)
            || (std::meta::is_integral_type(real) && real != ^^bool);
 }
+
+// `text` as a duration: digits, optionally a decimal point and more digits,
+// then `ms` or `s`; or zero without a unit. Fails with ExpectedDuration if
+// it isn't one, is finer than a millisecond, or is longer than INT32_MAX
+// milliseconds, the most D-Bus durations can say.
+auto parse_duration(std::string_view text) -> err::Result<std::chrono::milliseconds>;
 
 // A field's long name: its name, with `_` as `-`.
 using Name = reflect::FixedString<64>;
@@ -275,7 +293,9 @@ consteval auto check_options() -> std::string {
             const auto value = std::meta::template_arguments_of(type)[0];
             if (with.empty()) {
                 if (!is_builtin(value)) {
-                    return name + " needs cli::parse_with: its value isn't an integer or a string";
+                    return name
+                           + " needs cli::parse_with: its value isn't an integer, a string or a "
+                             "duration";
                 }
             } else {
                 const auto arguments = std::meta::template_arguments_of(
@@ -295,7 +315,9 @@ consteval auto check_options() -> std::string {
                            + ": cli::parse_with's function must return err::Result of the value";
                 }
                 if (!is_builtin(std::meta::remove_cvref(arguments[1]))) {
-                    return name + ": cli::parse_with's function must take an integer or a string";
+                    return name
+                           + ": cli::parse_with's function must take an integer, a string or a "
+                             "duration";
                 }
             }
         } else {
@@ -330,6 +352,8 @@ template <typename T>
 auto parse_value(std::string_view text) -> err::Result<T> {
     if constexpr (std::same_as<T, std::string>) {
         return std::string(text);
+    } else if constexpr (std::same_as<T, std::chrono::milliseconds>) {
+        return parse_duration(text);
     } else {
         T value{};
         const auto end = text.data() + text.size();

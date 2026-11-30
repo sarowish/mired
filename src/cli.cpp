@@ -146,4 +146,72 @@ auto render_help(
     return out;
 }
 
+auto parse_duration(std::string_view text) -> err::Result<std::chrono::milliseconds> {
+    constexpr std::int64_t longest = std::numeric_limits<std::int32_t>::max();
+    const auto invalid = [] {
+        return err::fail(ExpectedDuration{.max_ms = std::numeric_limits<std::int32_t>::max()});
+    };
+    const auto digits = [&](std::size_t from) {
+        auto to = from;
+        while (to < text.size() && '0' <= text[to] && text[to] <= '9') {
+            ++to;
+        }
+        return text.substr(from, to - from);
+    };
+
+    const auto whole = digits(0);
+    if (whole.empty()) {
+        return invalid();
+    }
+    auto rest = text.substr(whole.size());
+    std::string_view fraction;
+    if (rest.starts_with('.')) {
+        fraction = digits(whole.size() + 1);
+        if (fraction.empty()) {
+            return invalid();
+        }
+        rest = rest.substr(1 + fraction.size());
+    }
+    const auto zero = [](std::string_view part) {
+        return std::ranges::all_of(part, [](char c) { return c == '0'; });
+    };
+
+    // How many milliseconds the unit is, and how many decimal places that
+    // leaves room for.
+    std::int64_t scale = 0;
+    std::size_t places = 0;
+    if (rest == "ms") {
+        scale = 1;
+    } else if (rest == "s") {
+        scale = 1000;
+        places = 3;
+    } else if (rest.empty() && zero(whole) && zero(fraction)) {
+        return std::chrono::milliseconds(0);
+    } else {
+        return invalid();
+    }
+
+    while (fraction.ends_with('0')) {
+        fraction.remove_suffix(1);
+    }
+    if (fraction.size() > places) {
+        return invalid();
+    }
+    std::int64_t units = 0;
+    if (const auto [end, error] = std::from_chars(whole.data(), whole.data() + whole.size(), units);
+        error != std::errc{} || units > longest / scale)
+    {
+        return invalid();
+    }
+    std::int64_t thousandths = 0;
+    for (std::size_t i = 0; i < places; ++i) {
+        thousandths = thousandths * 10 + (i < fraction.size() ? fraction[i] - '0' : 0);
+    }
+    const auto total = units * scale + thousandths;
+    if (total > longest) {
+        return invalid();
+    }
+    return std::chrono::milliseconds(total);
+}
+
 } // namespace mired::cli
