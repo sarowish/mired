@@ -1,5 +1,6 @@
 // The mired executable: reads the command line, then runs the daemon on the
-// Wayland display and the session bus until SIGINT or SIGTERM.
+// Wayland display and the session bus until SIGINT or SIGTERM: a
+// transition back unless the session is ending, cut short by a second one.
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +17,7 @@ import mired.err;
 import mired.event;
 import mired.log;
 import mired.notify;
+import mired.session;
 import mired.wayland;
 
 namespace {
@@ -28,6 +30,7 @@ namespace event = mired::event;
 namespace ex = mired::ex;
 namespace log = mired::log;
 namespace notify = mired::notify;
+namespace session = mired::session;
 namespace wayland = mired::wayland;
 
 constexpr std::string_view program = "mired";
@@ -53,14 +56,34 @@ Options {
     bool verbose = false;
 };
 
-// Completes when the first of `signals` arrives.
-auto first_signal(const event::Signals& signals) -> event::Task<> {
+auto signal_name(int number) -> const char* {
+    const char* name = sigabbrev_np(number);
+    return name != nullptr ? name : "?";
+}
+
+// Completes when the first of `signals` arrives, with how to shut down: in
+// a transition, unless the session is ending.
+auto shutdown(const event::Signals& signals) -> event::Task<daemon::Shutdown> {
     auto signal = co_await event::into_result(signals.next());
     if (!signal) {
         co_yield ex::with_error(std::move(signal).error());
     }
-    const char* name = sigabbrev_np(*signal);
-    log::info({{"signal", name != nullptr ? name : "?"}}, "shutting down");
+    const bool ending = co_await session::ending(session::Environment::current(), signal->sender);
+    const auto name = signal_name(signal->number);
+    if (ending) {
+        log::info({{"signal", name}, {"sender", signal->sender}}, "shutting down with the session");
+        co_return daemon::Shutdown::immediate;
+    }
+    log::info({{"signal", name}, {"sender", signal->sender}}, "shutting down");
+    co_return daemon::Shutdown::transition;
+}
+
+// Completes when the next of `signals` arrives.
+auto hurry(const event::Signals& signals) -> event::Task<> {
+    auto signal = co_await event::into_result(signals.next());
+    if (!signal) {
+        co_yield ex::with_error(std::move(signal).error());
+    }
 }
 
 auto run(const Options& options) -> int {
@@ -90,7 +113,8 @@ auto run(const Options& options) -> int {
                 .transition = options.transition.value_or(daemon::default_transition),
             },
             {.wayland = *connection, .connect_bus = dbus::Bus::user, .ready = ready},
-            first_signal(*signals)
+            shutdown(*signals),
+            hurry(*signals)
         )
     );
     if (!outcome) {

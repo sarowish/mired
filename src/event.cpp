@@ -315,7 +315,34 @@ struct OwnedFd {
     }
 };
 
+// Passes a stop request on to another stop source.
+struct Forward {
+    ex::inplace_stop_source* to;
+
+    auto operator()() const noexcept -> void {
+        to->request_stop();
+    }
+};
+
 } // namespace
+
+auto until_ended(Task<> task, ex::inplace_stop_source& end) -> Task<> {
+    const auto stop = co_await ex::read_env(ex::get_stop_token);
+    const ex::stop_callback_for_t<decltype(stop), Forward> forward(stop, Forward{&end});
+    bool stopped = false;
+    auto outcome = co_await into_result(
+        ex::write_env(std::move(task), ex::prop(ex::get_stop_token, end.get_token()))
+        | ex::upon_stopped([&stopped]() noexcept { stopped = true; })
+    );
+    if (!outcome) {
+        co_yield ex::with_error(std::move(outcome).error());
+    }
+    // Stopped from outside, not by `end`: whatever awaits this has to stop
+    // too, not carry on as if the work were done.
+    if (stopped && stop.stop_requested()) {
+        co_await ex::just_stopped();
+    }
+}
 
 auto sleep_until(Deadline deadline) -> Task<> {
     // A wait on an fd that never becomes ready ends at its deadline.
@@ -370,7 +397,7 @@ Signals::~Signals() {
     release(blocked_);
 }
 
-auto Signals::next() const -> Task<int> {
+auto Signals::next() const -> Task<Signal> {
     while (true) {
         auto ready = co_await into_result(wait(fd_, readable));
         if (!ready) {
@@ -381,7 +408,10 @@ auto Signals::next() const -> Task<int> {
         if (size >= 0) {
             // signalfd reads whole records.
             contract_assert(static_cast<std::size_t>(size) == sizeof info);
-            co_return static_cast<int>(info.ssi_signo);
+            co_return Signal{
+                .number = static_cast<int>(info.ssi_signo),
+                .sender = static_cast<std::int32_t>(info.ssi_pid),
+            };
         }
         // EAGAIN: something else took the signal first.
         if (errno != EAGAIN && errno != EINTR) {

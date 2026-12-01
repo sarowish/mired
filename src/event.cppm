@@ -634,6 +634,19 @@ auto wait(int fd, Events events, std::optional<Deadline> deadline = std::nullopt
 // Completes once `deadline` has passed.
 auto sleep_until(Deadline deadline) -> Task<>;
 
+// Runs `task` until `end` is asked to stop, or until this is stopped: for
+// running a service, such as a connection, alongside work that ends it.
+// Ended by `end`, it succeeds; stopped from outside, it's stopped.
+auto until_ended(Task<> task, ex::inplace_stop_source& end) -> Task<>;
+
+// A signal that arrived, and who sent it.
+struct Signal {
+    int number;
+    // The sending process, or 0 if it was the kernel, as for Ctrl-C in a
+    // terminal.
+    std::int32_t sender;
+};
+
 // Takes over some signals: blocks them for the calling thread and reads
 // them from a signalfd, so a Task can wait for them. Destroying it discards
 // those that arrived unread and unblocks the ones it blocked. Child
@@ -653,9 +666,8 @@ public:
             : fd_(std::exchange(other.fd_, -1)), blocked_(std::move(other.blocked_)) {}
     auto operator=(Signals&&) -> Signals& = delete;
 
-    // The number of the next signal to arrive. The Signals has to outlive
-    // the task.
-    auto next() const -> Task<int>;
+    // The next signal to arrive. The Signals has to outlive the task.
+    auto next() const -> Task<Signal>;
 
 private:
     Signals(int fd, std::vector<int> blocked) : fd_(fd), blocked_(std::move(blocked)) {}

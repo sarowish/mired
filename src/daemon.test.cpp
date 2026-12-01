@@ -64,6 +64,19 @@ auto uploads_to(
     return found;
 }
 
+// Completes with `how` once `body` has.
+auto then_shut_down(event::Task<> body, daemon::Shutdown how) -> event::Task<daemon::Shutdown> {
+    if (auto done = co_await event::into_result(std::move(body)); !done) {
+        co_yield ex::with_error(std::move(done).error());
+    }
+    co_return how;
+}
+
+// Doesn't complete within a test.
+auto never() -> event::Task<> {
+    co_await event::sleep_until(std::chrono::steady_clock::now() + std::chrono::hours(1));
+}
+
 // A compositor with two outputs, each with four-entry ramps, a connection
 // to it, and a session bus that mired can reach twice: each connection goes
 // to the next of two fake bus daemons.
@@ -108,11 +121,20 @@ struct World {
         return std::move(*connection);
     }
 
-    // Runs mired until `shutdown` completes, then lets it shut down.
+    // Runs mired until `shutdown` completes, then lets it shut down at once.
     auto run(
         daemon::Settings settings,
         event::Task<> shutdown
     ) -> err::Result<std::optional<std::monostate>> {
+        return run(settings, then_shut_down(std::move(shutdown), daemon::Shutdown::immediate));
+    }
+
+    // Runs mired until `shutdown` completes, then lets it shut down as that
+    // says, `hurry` cutting a transition back short.
+    auto
+    run(daemon::Settings settings,
+        event::Task<daemon::Shutdown> shutdown,
+        event::Task<> hurry = never()) -> err::Result<std::optional<std::monostate>> {
         const auto connect = [this] {
             return connect_bus();
         };
@@ -130,7 +152,8 @@ struct World {
             daemon::run(
                 settings,
                 {.wayland = connection, .connect_bus = connect, .ready = ready, .backoff = backoff},
-                std::move(shutdown)
+                std::move(shutdown),
+                std::move(hurry)
             ),
             compositor.run(),
             buses[0].run(),
@@ -255,6 +278,104 @@ TEST(Daemon, TransitionsFromTheCompositorsGammaToTheStartingTemperature) {
         }
         EXPECT_TRUE(shows(uploads.back(), ramp_for(3400))) << output;
     }
+}
+
+// Once the outputs show the starting 3400 K, optionally takes DP-1's
+// control away, notes how many uploads there have been, and shuts down as
+// `how` says.
+auto shut_down_once_warm(
+    World& world,
+    daemon::Shutdown how,
+    std::size_t& uploads_before,
+    bool lose_dp1 = false
+) -> event::Task<daemon::Shutdown> {
+    co_await until_both_show(world, 3400);
+    if (lose_dp1) {
+        world.compositor.fail_gamma_control("DP-1");
+        co_await world.connection.roundtrip();
+        co_await world.connection.roundtrip();
+    }
+    uploads_before = world.compositor.uploads().size();
+    co_return how;
+}
+
+TEST(Daemon, StoppedDirectlyItTransitionsBackToTheCompositorsGamma) {
+    World world;
+    std::size_t before = 0;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = std::chrono::milliseconds(300)},
+        shut_down_once_warm(world, daemon::Shutdown::transition, before)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    const std::vector<test::Upload> after(
+        world.compositor.uploads().begin() + static_cast<std::ptrdiff_t>(before),
+        world.compositor.uploads().end()
+    );
+    for (const auto* output : {"DP-1", "HDMI-A-1"}) {
+        const auto frames = uploads_to(after, output);
+        // Frames on the way back, cooler each time: more blue.
+        ASSERT_FALSE(frames.empty()) << output;
+        EXPECT_GT(frames.front().blue.back(), ramp_for(3400).blue().back()) << output;
+        // A frame on the way, not a jump to neutral.
+        EXPECT_LT(frames.front().blue.back(), ramp_for(6500).blue().back()) << output;
+        for (std::size_t i = 1; i < frames.size(); ++i) {
+            EXPECT_GE(frames[i].blue.back(), frames[i - 1].blue.back()) << output << " " << i;
+        }
+    }
+    EXPECT_EQ(world.compositor.gamma_controls(), 0);
+}
+
+TEST(Daemon, WhenTheSessionEndsItGivesTheGammaBackAtOnce) {
+    World world;
+    std::size_t before = 0;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = std::chrono::milliseconds(300)},
+        shut_down_once_warm(world, daemon::Shutdown::immediate, before)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(world.compositor.uploads().size(), before);
+    EXPECT_EQ(world.compositor.gamma_controls(), 0);
+}
+
+TEST(Daemon, TransitioningBackLeavesLostOutputsAlone) {
+    World world;
+    std::size_t before = 0;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = std::chrono::milliseconds(300)},
+        shut_down_once_warm(world, daemon::Shutdown::transition, before, /*lose_dp1=*/true)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    const std::vector<test::Upload> after(
+        world.compositor.uploads().begin() + static_cast<std::ptrdiff_t>(before),
+        world.compositor.uploads().end()
+    );
+    // Taking DP-1 back only to give it up would show mired's look on it
+    // first.
+    EXPECT_TRUE(uploads_to(after, "DP-1").empty());
+    EXPECT_FALSE(uploads_to(after, "HDMI-A-1").empty());
+}
+
+auto hurry_soon() -> event::Task<> {
+    co_await event::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
+}
+
+TEST(Daemon, ASecondSignalCutsTheTransitionBackShort) {
+    World world;
+    int controls = 0;
+    const auto start = std::chrono::steady_clock::now();
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = std::chrono::seconds(20)},
+        then_shut_down(
+            once_applied(world.connection, world.compositor, controls),
+            daemon::Shutdown::transition
+        ),
+        hurry_soon()
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(controls, 2);
+    EXPECT_EQ(world.compositor.gamma_controls(), 0);
+    // Nowhere near the transition's 20 s.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
 }
 
 TEST(Daemon, FailsWithStatus1WhenItCantSayItsReady) {
@@ -723,6 +844,63 @@ TEST(Daemon, TurningIdentityOnLeavesLostOutputsAlone) {
     // Taking DP-1 back would show the warm look on it, only to move it to
     // neutral and give it up again.
     EXPECT_EQ(to_dp1, 0u);
+}
+
+// Once the outputs show 3400 K, a client starts a 20 s transition back to
+// identity, and mired is told to stop.
+auto stop_during_a_long_transition(World& world) -> event::Task<daemon::Shutdown> {
+    co_await until_both_show(world, 3400);
+    co_await world.buses[0].name_requested(1);
+    co_await apply_identity(world.buses[0], true, 20'000);
+    co_return daemon::Shutdown::transition;
+}
+
+TEST(Daemon, StoppingTakesItsOwnTimeEvenDuringAClientsLongerTransition) {
+    World world;
+    const auto start = std::chrono::steady_clock::now();
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = std::chrono::milliseconds(300)},
+        stop_during_a_long_transition(world)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(world.compositor.gamma_controls(), 0);
+    // Nowhere near the client's 20 s.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+}
+
+// Shuts down once mired is on the bus.
+auto shut_down_once_on_the_bus(World& world) -> event::Task<daemon::Shutdown> {
+    co_await world.buses[0].name_requested(1);
+    co_return daemon::Shutdown::transition;
+}
+
+// As the second signal: once calls to mired fail, so it's off the bus.
+auto hurry_once_off_the_bus(World& world, bool& left) -> event::Task<> {
+    while (true) {
+        if (auto got = co_await event::into_result(get(world.buses[0], "Temperature")); !got) {
+            break;
+        }
+        co_await event::sleep_until(
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(5)
+        );
+    }
+    left = true;
+}
+
+TEST(Daemon, LeavesTheBusBeforeTransitioningBack) {
+    World world;
+    bool left = false;
+    const auto start = std::chrono::steady_clock::now();
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = std::chrono::seconds(20)},
+        shut_down_once_on_the_bus(world),
+        hurry_once_off_the_bus(world, left)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_TRUE(left);
+    // Still on the bus, it would take changes that retarget the transition
+    // back, and only leave once the 20 s were up.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
 }
 
 auto lose_then_repeat(World& world, int& controls) -> event::Task<> {

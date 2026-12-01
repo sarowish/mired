@@ -297,6 +297,25 @@ auto Bus::connect_to_fd(int fd) -> err::Result<Bus> {
     return bus;
 }
 
+auto Bus::connect_to_peer(const std::string& address) -> err::Result<Bus> {
+    const auto failed = [&](int result) {
+        return err::fail(ConnectFailed{.bus = address, .code = code(result)});
+    };
+    sd_bus* raw = nullptr;
+    if (const int result = sd_bus_new(&raw); result < 0) {
+        return failed(result);
+    }
+    Bus bus(raw);
+    if (const int result = sd_bus_set_address(raw, address.c_str()); result < 0) {
+        return failed(result);
+    }
+    // Starts connecting without waiting: run() finishes it.
+    if (const int result = sd_bus_start(raw); result < 0) {
+        return failed(result);
+    }
+    return bus;
+}
+
 // sd-bus's sequence for running in another loop: process until there's
 // nothing left to do, then wait for what sd_bus_get_events asks for, until
 // the deadline sd_bus_get_timeout gives.

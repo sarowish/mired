@@ -1,10 +1,10 @@
 // mired itself: the look it's started with, kept on every output and
 // changed over D-Bus, until it's told to shut down.
 //
-//     auto outcome = loop.run(daemon::run(settings, services, shutdown));
+//     auto outcome = loop.run(daemon::run(settings, services, shutdown, hurry));
 //
-// The caller makes the connections and decides when to shut down, so main
-// can use the real ones and tests fakes.
+// The caller makes the connections and decides when and how to shut down,
+// so main can use the real ones and tests fakes.
 export module mired.daemon;
 
 import std;
@@ -59,10 +59,22 @@ struct Services {
     Backoff backoff = {};
 };
 
+// How mired is to shut down, as the caller decides it.
+enum class Shutdown {
+    // Back to the compositor's gamma in a transition, as when someone
+    // stops mired directly.
+    transition,
+    // Giving the gamma back at once, as when the session is ending and a
+    // transition would only hold it up.
+    immediate,
+};
+
 // Moves the outputs from the compositor's gamma to the starting look in a
 // transition, and keeps the look on every output, as outputs come and go,
-// until `shutdown` completes. Then it gives every output's gamma back and
-// waits until the compositor has restored it.
+// until `shutdown` completes. Then it leaves the bus, moves the outputs back
+// to the compositor's gamma as `shutdown` says, gives every output's gamma
+// back and waits until the compositor has restored it. `hurry`, awaited only
+// during a transition back, cuts it short, as a second signal should.
 //
 // It's ready once the transition to the starting look has begun, its first
 // frame with the compositor, or, without a starting look, once the
@@ -83,7 +95,12 @@ struct Services {
 // (wayland::ProtocolError), or if another connection has the bus name
 // (dbus::NameTaken). Stopping it ends it without giving the gamma back
 // first; the compositor restores it when the connection closes anyway.
-auto run(Settings settings, Services services, event::Task<> shutdown) -> event::Task<>;
+auto run(
+    Settings settings,
+    Services services,
+    event::Task<Shutdown> shutdown,
+    event::Task<> hurry
+) -> event::Task<>;
 
 // The exit status for an error that ended mired: 3 (LSB's "unimplemented
 // feature") if the compositor lacks wlr-gamma-control, so the systemd unit

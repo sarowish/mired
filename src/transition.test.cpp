@@ -355,6 +355,19 @@ TEST(Driver, AsksForLostOutputsOnceARequestNeverAFrame) {
     EXPECT_EQ(world.recorder.reacquired, 3);
 }
 
+TEST(Driver, FinishCompletesOnceTheCompositorHasTheTarget) {
+    World world;
+    world.recorder.delay = 10ms;
+    world.driver.request(look(6500), 0ms);
+    world.driver.request(look(2500), 200ms);
+    // Without run(), as for the last transition at shutdown.
+    const auto outcome = world.loop.run(world.driver.finish());
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(world.recorder.applied.back(), look(2500));
+    EXPECT_FALSE(world.recorder.unsettled);
+    EXPECT_EQ(world.driver.ends(), std::nullopt);
+}
+
 auto turn_back(World& world) -> event::Task<> {
     world.driver.request(look(3400), 0ms);
     world.driver.request(backend::Look{}, 1000ms);

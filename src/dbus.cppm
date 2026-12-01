@@ -302,6 +302,12 @@ public:
     // To a bus over `fd`, a connected socket, which the Bus takes over.
     static auto connect_to_fd(int fd) -> err::Result<Bus>;
 
+    // Straight to a peer at `address`, a D-Bus address such as
+    // `unix:path=/run/user/1000/systemd/private`, rather than to a bus: it
+    // says no Hello and has no name. The connection completes while run()
+    // runs, and calls made before then wait for it.
+    static auto connect_to_peer(const std::string& address) -> err::Result<Bus>;
+
     // Takes over `bus`, a started connection, such as one sd-bus was told to
     // serve as the bus end of.
     static auto adopt(sd_bus* bus) noexcept -> Bus {

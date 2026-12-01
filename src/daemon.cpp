@@ -142,27 +142,6 @@ private:
     std::chrono::milliseconds transition_;
 };
 
-struct Forward {
-    ex::inplace_stop_source* to;
-
-    auto operator()() const noexcept -> void {
-        to->request_stop();
-    }
-};
-
-// Runs `task` until `end` is asked to stop, or until this is stopped.
-auto until_ended(event::Task<> task, ex::inplace_stop_source& end) -> event::Task<> {
-    const auto stop = co_await ex::read_env(ex::get_stop_token);
-    const ex::stop_callback_for_t<decltype(stop), Forward> forward(stop, Forward{&end});
-    auto outcome = co_await event::into_result(
-        ex::write_env(std::move(task), ex::prop(ex::get_stop_token, end.get_token()))
-        | ex::upon_stopped([]() noexcept {})
-    );
-    if (!outcome) {
-        co_yield ex::with_error(std::move(outcome).error());
-    }
-}
-
 // Asks for the bus name, and says so once it's mired's.
 auto take_name(dbus::Bus& bus, bool& reconnecting) -> event::Task<> {
     if (auto taken = co_await event::into_result(bus.request_name(bus_name)); !taken) {
@@ -222,12 +201,61 @@ auto stay_on_the_bus(Services services, Control& control) -> event::Task<> {
     }
 }
 
-// Waits for `shutdown`, then ends the bus connection.
-auto then_leave_the_bus(event::Task<> shutdown, ex::inplace_stop_source& end_bus) -> event::Task<> {
-    if (auto done = co_await event::into_result(std::move(shutdown)); !done) {
+// Waits for `shutdown`, records how to shut down in `how`, then ends the
+// bus connection.
+auto then_leave_the_bus(
+    event::Task<Shutdown> shutdown,
+    Shutdown& how,
+    ex::inplace_stop_source& end_bus
+) -> event::Task<> {
+    auto asked = co_await event::into_result(std::move(shutdown));
+    if (!asked) {
+        co_yield ex::with_error(std::move(asked).error());
+    }
+    how = *asked;
+    end_bus.request_stop();
+}
+
+// Runs `task`, then stops `end`.
+auto then_end(event::Task<> task, ex::inplace_stop_source& end) -> event::Task<> {
+    if (auto done = co_await event::into_result(std::move(task)); !done) {
         co_yield ex::with_error(std::move(done).error());
     }
-    end_bus.request_stop();
+    end.request_stop();
+}
+
+auto log_hurry(event::Task<> hurry) -> event::Task<> {
+    if (auto hurried = co_await event::into_result(std::move(hurry)); !hurried) {
+        co_yield ex::with_error(std::move(hurried).error());
+    }
+    log::info("told again to stop; giving the gamma back at once");
+}
+
+// Moves the outputs back to the compositor's gamma over `duration`, unless
+// `hurry` completes first.
+auto transition_out(
+    transition::Driver& driver,
+    std::chrono::milliseconds duration,
+    event::Task<> hurry
+) -> event::Task<> {
+    // Identity takes no lost outputs back, so they aren't taken only to be
+    // given up.
+    driver.request(backend::Look{}, duration);
+    // The outputs show the compositor's gamma already: nothing to move.
+    if (!driver.ends()) {
+        co_return;
+    }
+    log::info({{"transition_ms", duration.count()}}, "moving back to the compositor's gamma");
+    ex::inplace_stop_source end;
+    auto finished = co_await event::into_result(
+        ex::when_all(
+            event::until_ended(then_end(driver.finish(), end), end),
+            event::until_ended(then_end(log_hurry(std::move(hurry)), end), end)
+        )
+    );
+    if (!finished) {
+        co_yield ex::with_error(std::move(finished).error());
+    }
 }
 
 // Whether `error` is the compositor closing the connection: it quit, which
@@ -248,11 +276,13 @@ auto starting_look(const Settings& settings) -> backend::Look {
 
 // Starts the transition to the starting look, says mired is ready once its
 // first frame has reached the compositor, and serves the look on the bus
-// until `shutdown` completes; then ends the driver's run.
+// until `shutdown` completes, recording how in `how`; then ends the
+// driver's run.
 auto serve(
     Settings settings,
     Services services,
-    event::Task<> shutdown,
+    event::Task<Shutdown> shutdown,
+    Shutdown& how,
     backend::WlrGammaControl& gamma,
     transition::Driver& driver,
     ex::inplace_stop_source& end_transitions
@@ -278,8 +308,8 @@ auto serve(
     ex::inplace_stop_source end_bus;
     auto served = co_await event::into_result(
         ex::when_all(
-            until_ended(stay_on_the_bus(services, control), end_bus),
-            then_leave_the_bus(std::move(shutdown), end_bus)
+            event::until_ended(stay_on_the_bus(services, control), end_bus),
+            then_leave_the_bus(std::move(shutdown), how, end_bus)
         )
     );
     if (!served) {
@@ -291,7 +321,8 @@ auto serve(
 auto operate(
     Settings settings,
     Services services,
-    event::Task<> shutdown,
+    event::Task<Shutdown> shutdown,
+    event::Task<> hurry,
     ex::inplace_stop_source& end_connection
 ) -> event::Task<> {
     std::optional<backend::WlrGammaControl> gamma(std::in_place, services.wayland);
@@ -301,15 +332,25 @@ auto operate(
     {
         transition::Driver driver(transition::Screen::of(*gamma));
         ex::inplace_stop_source end_transitions;
+        auto how = Shutdown::immediate;
         // If either fails, when_all stops the other.
         auto served = co_await event::into_result(
             ex::when_all(
-                until_ended(driver.run(), end_transitions),
-                serve(settings, services, std::move(shutdown), *gamma, driver, end_transitions)
+                event::until_ended(driver.run(), end_transitions),
+                serve(settings, services, std::move(shutdown), how, *gamma, driver, end_transitions)
             )
         );
         if (!served) {
             co_yield ex::with_error(std::move(served).error());
+        }
+        // An instant one would only do what giving the gamma back does.
+        if (how == Shutdown::transition && settings.transition > std::chrono::milliseconds(0)) {
+            auto moved = co_await event::into_result(
+                transition_out(driver, settings.transition, std::move(hurry))
+            );
+            if (!moved) {
+                co_yield ex::with_error(std::move(moved).error());
+            }
         }
     }
     // Destroying the controls gives each output's gamma back; once the
@@ -330,13 +371,18 @@ auto Backoff::wait(int retry) const -> std::chrono::milliseconds {
     return std::chrono::floor<std::chrono::milliseconds>(grown);
 }
 
-auto run(Settings settings, Services services, event::Task<> shutdown) -> event::Task<> {
+auto run(
+    Settings settings,
+    Services services,
+    event::Task<Shutdown> shutdown,
+    event::Task<> hurry
+) -> event::Task<> {
     ex::inplace_stop_source end_connection;
     // If either fails, when_all stops the other.
     auto outcome = co_await event::into_result(
         ex::when_all(
-            until_ended(services.wayland.run(), end_connection),
-            operate(settings, services, std::move(shutdown), end_connection)
+            event::until_ended(services.wayland.run(), end_connection),
+            operate(settings, services, std::move(shutdown), std::move(hurry), end_connection)
         )
     );
     if (!outcome) {

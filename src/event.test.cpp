@@ -233,6 +233,34 @@ TEST(SleepUntil, EndsWhenStopped) {
     EXPECT_EQ(*outcome, std::nullopt);
 }
 
+TEST(UntilEnded, SucceedsWhenEndedButIsStoppedFromOutside) {
+    auto loop = make_loop();
+    const auto hour_from_now = std::chrono::steady_clock::now() + std::chrono::hours(1);
+
+    ex::inplace_stop_source end;
+    auto ending = loop.scheduler().schedule() | ex::then([&end]() noexcept { end.request_stop(); });
+    const auto ended = loop.run(
+        ex::when_all(event::until_ended(event::sleep_until(hour_from_now), end), std::move(ending))
+    );
+    ASSERT_TRUE(ended.has_value());
+    EXPECT_TRUE(ended->has_value());
+
+    // Stopped from outside, the code awaiting it mustn't carry on as if its
+    // work were done.
+    ex::inplace_stop_source unused;
+    bool carried_on = false;
+    const auto awaiting = [&]() -> event::Task<> {
+        co_await event::until_ended(event::sleep_until(hour_from_now), unused);
+        carried_on = true;
+    };
+    const auto stop = []() -> event::Task<> {
+        co_await ex::just_stopped();
+    };
+    const auto stopped = loop.run(ex::when_all(awaiting(), stop()));
+    ASSERT_TRUE(stopped.has_value());
+    EXPECT_FALSE(carried_on);
+}
+
 TEST(Wait, BeingStoppedStopsWatchingTheFd) {
     auto loop = make_loop();
     const Pipe pipe;
@@ -281,7 +309,10 @@ TEST(Signals, NextGivesTheSignalThatArrives) {
     auto send = loop.scheduler().schedule() | ex::then([]() noexcept { raise(SIGUSR2); });
     const auto outcome = loop.run(ex::when_all(signals->next(), std::move(send)));
     ASSERT_TRUE(outcome.has_value());
-    EXPECT_EQ(*outcome, std::optional(SIGUSR2));
+    ASSERT_TRUE(outcome->has_value());
+    EXPECT_EQ((*outcome)->number, SIGUSR2);
+    // raise() sends it from this process.
+    EXPECT_EQ((*outcome)->sender, getpid());
 }
 
 TEST(Signals, DestroyingUnblocksOnlyTheSignalsItBlocked) {

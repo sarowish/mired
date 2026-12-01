@@ -178,12 +178,20 @@ public:
     // one can run at a time.
     auto run() -> event::Task<>;
 
+    // As run(), but completes once the outputs show the target and the
+    // compositor has it: for a last transition, with run() no longer
+    // running.
+    auto finish() -> event::Task<>;
+
 private:
     // When the next frame is due, from `now` on.
     auto due(Clock::time_point now) const -> Clock::time_point;
 
     // request() without taking back lost outputs.
     auto move_to(const backend::Look& target, std::chrono::milliseconds duration) -> void;
+
+    // run() and finish(): until stopped, or until `until_done` and done.
+    auto drive(bool until_done) -> event::Task<>;
 
     // Sends the frame for `now` unless the outputs show it already.
     auto tick(Clock::time_point now) -> void;

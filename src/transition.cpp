@@ -162,6 +162,14 @@ auto Driver::wake() -> void {
 }
 
 auto Driver::run() -> event::Task<> {
+    return drive(false);
+}
+
+auto Driver::finish() -> event::Task<> {
+    return drive(true);
+}
+
+auto Driver::drive(bool until_done) -> event::Task<> {
     const OwnedFd woken{eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)};
     if (woken.fd < 0) {
         co_yield ex::with_error(
@@ -171,7 +179,7 @@ auto Driver::run() -> event::Task<> {
     wake_fd_ = woken.fd;
     const Detach detach{&wake_fd_};
 
-    while (true) {
+    while (!until_done || transition_ || in_flight_) {
         // Nothing goes out until the compositor has the last frame; a
         // request meanwhile only replaces the transition.
         if (in_flight_) {
