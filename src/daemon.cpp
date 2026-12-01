@@ -157,8 +157,8 @@ auto take_name(dbus::Bus& bus, bool& reconnecting) -> event::Task<> {
 
 // Keeps `control` on the session bus, connecting again after a wait
 // whenever the connection is lost or the bus can't be reached, until
-// stopped. Fails if another connection has the name, or if the bus refuses
-// it some other way while connected.
+// stopped. Fails if another connection has the name, if the bus refuses it
+// some other way while connected, or if it can't wait.
 auto stay_on_the_bus(Services services, Control& control) -> event::Task<> {
     int retry = 0;
     // Whether the bus has been missing since it was last there; each outage
@@ -194,9 +194,12 @@ auto stay_on_the_bus(Services services, Control& control) -> event::Task<> {
         } else {
             log::debug({{"error", bus.error()}}, "still can't reach the session bus");
         }
-        co_await event::sleep_until(
-            std::chrono::steady_clock::now() + services.backoff.wait(retry)
+        auto waited = co_await event::into_result(
+            event::sleep_until(std::chrono::steady_clock::now() + services.backoff.wait(retry))
         );
+        if (!waited) {
+            co_yield ex::with_error(std::move(waited).error());
+        }
         ++retry;
     }
 }
