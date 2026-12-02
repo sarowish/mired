@@ -1,0 +1,73 @@
+// mired's D-Bus API: the interface its object implements, and where to find
+// it. The daemon implements Interface; clients call it through its
+// reflected members, so both sides share these declarations.
+//
+//     auto object = dbus::Object<control::Interface>::add(bus, control::object_path, control);
+export module mired.control;
+
+import std;
+import mired.dbus;
+import mired.err;
+
+export namespace mired::control {
+
+// The name mired takes on the session bus, and its interface's name.
+inline constexpr const char* bus_name = "io.github.sarowish.Mired1";
+
+// Where its object is.
+inline constexpr const char* object_path = "/io/github/sarowish/Mired1";
+
+// The look, as D-Bus clients see and change it. Every change moves the
+// outputs to the new look in a transition.
+class [[=dbus::interface(bus_name)]]
+Interface {
+public:
+    Interface() = default;
+    Interface(const Interface&) = delete;
+    auto operator=(const Interface&) -> Interface& = delete;
+    virtual ~Interface() = default;
+
+    // The requested temperature, in kelvins, kept while Identity is on.
+    // Reads the target, not what a transition shows on the way.
+    [[=dbus::property]]
+    virtual auto temperature() const -> std::uint32_t = 0;
+
+    // As ApplyTemperature over the default duration.
+    virtual auto set_temperature(std::uint32_t kelvin) -> err::Result<void> = 0;
+
+    // Whether the outputs have, or are on their way back to, the
+    // compositor's own gamma.
+    [[=dbus::property]]
+    virtual auto identity() const -> bool = 0;
+
+    // As ApplyIdentity over the default duration.
+    virtual auto set_identity(bool value) -> err::Result<void> = 0;
+
+    // Sets the temperature and turns Identity off, over `duration_ms`
+    // milliseconds: -1 for mired's default, 0 at once, as a dragged slider
+    // wants. Fails with color::TemperatureOutOfRange or
+    // transition::InvalidDuration, changing nothing.
+    [[=dbus::method]]
+    virtual auto apply_temperature(
+        std::uint32_t kelvin,
+        std::int32_t duration_ms
+    ) -> err::Result<void> = 0;
+
+    // Turns Identity on or off over `duration_ms`, as for ApplyTemperature.
+    [[=dbus::method]]
+    virtual auto apply_identity(bool identity, std::int32_t duration_ms) -> err::Result<void> = 0;
+
+    // Moves the requested temperature by `delta` kelvins, as far as the
+    // supported range allows, turns Identity off, and returns the new
+    // temperature. The duration is as for ApplyTemperature. Adjusting the
+    // requested temperature, not what a transition shows, lets quick steps
+    // add up.
+    [[=dbus::method,
+      =dbus::returns("temperature")]]
+    virtual auto adjust_temperature(
+        std::int32_t delta,
+        std::int32_t duration_ms
+    ) -> err::Result<std::uint32_t> = 0;
+};
+
+} // namespace mired::control

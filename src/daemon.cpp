@@ -7,6 +7,7 @@ module mired.daemon;
 import std;
 import mired.backend;
 import mired.color;
+import mired.control;
 import mired.dbus;
 import mired.err;
 import mired.event;
@@ -18,10 +19,9 @@ namespace mired::daemon {
 
 namespace {
 
-// The look, as D-Bus clients see and change it. Every change goes to the
-// driver, which moves the outputs to it in a transition.
-class [[=dbus::interface(bus_name)]]
-Control {
+// mired's control::Interface: every change goes to the driver, which moves
+// the outputs to it in a transition.
+class Control final : public control::Interface {
 public:
     // Starts moving the outputs to `look`, over `transition`, the duration
     // changes take unless a client says otherwise.
@@ -30,36 +30,26 @@ public:
         driver_->request(look_, transition_);
     }
 
-    // The requested temperature, in kelvins, kept while Identity is on.
-    // Reads the target, not what a transition shows on the way.
-    [[=dbus::property]]
-    auto temperature() const -> std::uint32_t {
+    auto temperature() const -> std::uint32_t override {
         return look_.temperature.kelvin();
     }
 
-    // As ApplyTemperature over the default duration.
-    auto set_temperature(std::uint32_t kelvin) -> err::Result<void> {
+    auto set_temperature(std::uint32_t kelvin) -> err::Result<void> override {
         return apply_temperature(kelvin, -1);
     }
 
-    // Whether the outputs have, or are on their way back to, the
-    // compositor's own gamma.
-    [[=dbus::property]]
-    auto identity() const -> bool {
+    auto identity() const -> bool override {
         return look_.identity;
     }
 
-    // As ApplyIdentity over the default duration.
-    auto set_identity(bool value) -> err::Result<void> {
+    auto set_identity(bool value) -> err::Result<void> override {
         return apply_identity(value, -1);
     }
 
-    // Sets the temperature and turns Identity off, over `duration_ms`
-    // milliseconds: -1 for mired's default, 0 at once, as a dragged slider
-    // wants. Fails with color::TemperatureOutOfRange or
-    // transition::InvalidDuration, changing nothing.
-    [[=dbus::method]]
-    auto apply_temperature(std::uint32_t kelvin, std::int32_t duration_ms) -> err::Result<void> {
+    auto apply_temperature(
+        std::uint32_t kelvin,
+        std::int32_t duration_ms
+    ) -> err::Result<void> override {
         auto temperature = color::Temperature::from_kelvin(kelvin);
         if (!temperature) {
             return std::unexpected(std::move(temperature).error());
@@ -72,9 +62,7 @@ public:
         return {};
     }
 
-    // Turns Identity on or off over `duration_ms`, as for ApplyTemperature.
-    [[=dbus::method]]
-    auto apply_identity(bool identity, std::int32_t duration_ms) -> err::Result<void> {
+    auto apply_identity(bool identity, std::int32_t duration_ms) -> err::Result<void> override {
         const auto duration = duration_of(duration_ms);
         if (!duration) {
             return std::unexpected(duration.error());
@@ -83,17 +71,10 @@ public:
         return {};
     }
 
-    // Moves the requested temperature by `delta` kelvins, as far as the
-    // supported range allows, turns Identity off, and returns the new
-    // temperature. The duration is as for ApplyTemperature. Adjusting the
-    // requested temperature, not what a transition shows, lets quick steps
-    // add up.
-    [[=dbus::method,
-      =dbus::returns("temperature")]]
     auto adjust_temperature(
         std::int32_t delta,
         std::int32_t duration_ms
-    ) -> err::Result<std::uint32_t> {
+    ) -> err::Result<std::uint32_t> override {
         const auto duration = duration_of(duration_ms);
         if (!duration) {
             return std::unexpected(duration.error());
@@ -144,22 +125,22 @@ private:
 
 // Asks for the bus name, and says so once it's mired's.
 auto take_name(dbus::Bus& bus, bool& reconnecting) -> event::Task<> {
-    if (auto taken = co_await event::into_result(bus.request_name(bus_name)); !taken) {
+    if (auto taken = co_await event::into_result(bus.request_name(control::bus_name)); !taken) {
         co_yield ex::with_error(std::move(taken).error());
     }
     if (reconnecting) {
-        log::info({{"name", bus_name}}, "back on the session bus");
+        log::info({{"name", control::bus_name}}, "back on the session bus");
         reconnecting = false;
     } else {
-        log::info({{"name", bus_name}}, "on the session bus");
+        log::info({{"name", control::bus_name}}, "on the session bus");
     }
 }
 
-// Keeps `control` on the session bus, connecting again after a wait
+// Keeps `controller` on the session bus, connecting again after a wait
 // whenever the connection is lost or the bus can't be reached, until
 // stopped. Fails if another connection has the name, if the bus refuses it
 // some other way while connected, or if it can't wait.
-auto stay_on_the_bus(Services services, Control& control) -> event::Task<> {
+auto stay_on_the_bus(Services services, Control& controller) -> event::Task<> {
     int retry = 0;
     // Whether the bus has been missing since it was last there; each outage
     // gets one warning.
@@ -167,7 +148,8 @@ auto stay_on_the_bus(Services services, Control& control) -> event::Task<> {
     while (true) {
         if (auto bus = services.connect_bus()) {
             retry = 0;
-            auto object = dbus::Object<Control>::add(*bus, object_path, control);
+            auto object =
+                dbus::Object<control::Interface>::add(*bus, control::object_path, controller);
             if (!object) {
                 co_yield ex::with_error(std::move(object).error());
             }
@@ -277,7 +259,7 @@ auto serve(
     backend::WlrGammaControl& gamma,
     transition::Driver& driver
 ) -> event::Task<> {
-    Control control(driver, starting_look(settings), settings.transition);
+    Control controller(driver, starting_look(settings), settings.transition);
     if (settings.temperature) {
         log::info(
             {{"kelvin", settings.temperature->kelvin()},
@@ -295,7 +277,7 @@ auto serve(
     }
 
     // The bus comes last, so its name being there means mired works.
-    if (auto served = co_await event::into_result(stay_on_the_bus(services, control)); !served) {
+    if (auto served = co_await event::into_result(stay_on_the_bus(services, controller)); !served) {
         co_yield ex::with_error(std::move(served).error());
     }
 }

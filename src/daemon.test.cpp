@@ -7,6 +7,7 @@
 import std;
 import mired.backend;
 import mired.color;
+import mired.control;
 import mired.daemon;
 import mired.dbus;
 import mired.err;
@@ -21,6 +22,7 @@ namespace {
 
 namespace backend = mired::backend;
 namespace color = mired::color;
+namespace control = mired::control;
 namespace daemon = mired::daemon;
 namespace dbus = mired::dbus;
 namespace err = mired::err;
@@ -501,7 +503,7 @@ TEST(Daemon, FailsWithStatus1WhenTheCompositorRejectsARequest) {
 // The D-Bus activation file is named after the bus name, as the bus
 // expects, and starts mired for that name.
 TEST(Daemon, TheActivationFileIsForItsBusName) {
-    std::ifstream file(std::format("{}/{}.service.in", MIRED_DIST_DIR, daemon::bus_name));
+    std::ifstream file(std::format("{}/{}.service.in", MIRED_DIST_DIR, control::bus_name));
     ASSERT_TRUE(file.is_open());
     std::optional<std::string> name;
     for (std::string line; std::getline(file, line);) {
@@ -509,7 +511,7 @@ TEST(Daemon, TheActivationFileIsForItsBusName) {
             name = line.substr(std::string_view("Name=").size());
         }
     }
-    EXPECT_EQ(name, std::optional<std::string>(daemon::bus_name));
+    EXPECT_EQ(name, std::optional<std::string>(control::bus_name));
 }
 
 TEST(Backoff, GrowsLikeGrpcsUpToTheLongestWait) {
@@ -545,7 +547,7 @@ auto control_call(
     auto message = dbus::method_call(
         bus.bus().get(),
         test::BusDaemon::client_name,
-        daemon::object_path,
+        control::object_path,
         interface,
         member
     );
@@ -555,7 +557,7 @@ auto control_call(
 
 auto set(test::BusDaemon& bus, const char* property, test::Value value) -> event::Task<> {
     auto message = control_call(bus, "org.freedesktop.DBus.Properties", "Set");
-    EXPECT_GE(sd_bus_message_append(message.get(), "ss", daemon::bus_name, property), 0);
+    EXPECT_GE(sd_bus_message_append(message.get(), "ss", control::bus_name, property), 0);
     EXPECT_GE(test::append_variant(message.get(), value), 0);
     auto reply = co_await event::into_result(dbus::call(std::move(message)));
     if (!reply) {
@@ -565,7 +567,7 @@ auto set(test::BusDaemon& bus, const char* property, test::Value value) -> event
 
 auto get(test::BusDaemon& bus, const char* property) -> event::Task<test::Value> {
     auto message = control_call(bus, "org.freedesktop.DBus.Properties", "Get");
-    EXPECT_GE(sd_bus_message_append(message.get(), "ss", daemon::bus_name, property), 0);
+    EXPECT_GE(sd_bus_message_append(message.get(), "ss", control::bus_name, property), 0);
     auto reply = co_await event::into_result(dbus::call(std::move(message)));
     if (!reply) {
         co_yield ex::with_error(std::move(reply).error());
@@ -580,7 +582,7 @@ auto adjust(
     std::int32_t delta,
     std::int32_t duration_ms = -1
 ) -> event::Task<std::uint32_t> {
-    auto message = control_call(bus, daemon::bus_name, "AdjustTemperature");
+    auto message = control_call(bus, control::bus_name, "AdjustTemperature");
     EXPECT_GE(sd_bus_message_append(message.get(), "ii", delta, duration_ms), 0);
     auto reply = co_await event::into_result(dbus::call(std::move(message)));
     if (!reply) {
@@ -596,7 +598,7 @@ auto apply_temperature(
     std::uint32_t kelvin,
     std::int32_t duration_ms
 ) -> event::Task<> {
-    auto message = control_call(bus, daemon::bus_name, "ApplyTemperature");
+    auto message = control_call(bus, control::bus_name, "ApplyTemperature");
     EXPECT_GE(sd_bus_message_append(message.get(), "ui", kelvin, duration_ms), 0);
     auto reply = co_await event::into_result(dbus::call(std::move(message)));
     if (!reply) {
@@ -609,7 +611,7 @@ auto apply_identity(
     bool identity,
     std::int32_t duration_ms
 ) -> event::Task<> {
-    auto message = control_call(bus, daemon::bus_name, "ApplyIdentity");
+    auto message = control_call(bus, control::bus_name, "ApplyIdentity");
     EXPECT_GE(sd_bus_message_append(message.get(), "bi", identity, duration_ms), 0);
     auto reply = co_await event::into_result(dbus::call(std::move(message)));
     if (!reply) {
@@ -646,8 +648,8 @@ TEST(Daemon, ATemperatureSetOverDBusReachesEveryOutput) {
     // Setting a temperature turns identity off: both in one signal.
     const auto& changes = world.buses[0].properties_changed();
     ASSERT_EQ(changes.size(), 1u);
-    EXPECT_EQ(changes[0].path, daemon::object_path);
-    EXPECT_EQ(changes[0].interface, daemon::bus_name);
+    EXPECT_EQ(changes[0].path, control::object_path);
+    EXPECT_EQ(changes[0].interface, control::bus_name);
     EXPECT_EQ(
         changes[0].changed,
         (std::map<std::string, test::Value>{
@@ -987,7 +989,7 @@ auto never(World& world) -> event::Task<> {
 
 TEST(Daemon, FailsWithStatus1IfAnotherConnectionHasTheName) {
     World world;
-    world.buses[0].give_away(daemon::bus_name);
+    world.buses[0].give_away(control::bus_name);
     const auto outcome = world.run({.temperature = color::Temperature(3400)}, never(world));
     ASSERT_FALSE(outcome.has_value());
     EXPECT_TRUE(outcome.error().is<dbus::NameTaken>()) << std::format("{}", outcome.error());

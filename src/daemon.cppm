@@ -16,12 +16,6 @@ import mired.wayland;
 
 export namespace mired::daemon {
 
-// The name mired takes on the session bus, and its interface's name.
-inline constexpr const char* bus_name = "io.github.sarowish.Mired1";
-
-// Where its object is.
-inline constexpr const char* object_path = "/io/github/sarowish/Mired1";
-
 // How long changes take unless a client says otherwise.
 inline constexpr std::chrono::milliseconds default_transition{1000};
 
