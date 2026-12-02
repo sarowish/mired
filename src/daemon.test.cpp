@@ -359,25 +359,6 @@ auto hurry_soon() -> event::Task<> {
     co_await event::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
 }
 
-TEST(Daemon, ASecondSignalCutsTheTransitionBackShort) {
-    World world;
-    int controls = 0;
-    const auto start = std::chrono::steady_clock::now();
-    const auto outcome = world.run(
-        {.temperature = color::Temperature(3400), .transition = std::chrono::seconds(20)},
-        then_shut_down(
-            once_applied(world.connection, world.compositor, controls),
-            daemon::Shutdown::transition
-        ),
-        hurry_soon()
-    );
-    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
-    EXPECT_EQ(controls, 2);
-    EXPECT_EQ(world.compositor.gamma_controls(), 0);
-    // Nowhere near the transition's 20 s.
-    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
-}
-
 TEST(Daemon, FailsWithStatus1WhenItCantSayItsReady) {
     World world;
     world.on_ready = [] -> err::Result<void> {
@@ -868,9 +849,13 @@ TEST(Daemon, StoppingTakesItsOwnTimeEvenDuringAClientsLongerTransition) {
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
 }
 
-// Shuts down once mired is on the bus.
-auto shut_down_once_on_the_bus(World& world) -> event::Task<daemon::Shutdown> {
+// Once mired is on the bus, has a client put 3400 K on the outputs at once,
+// then shuts down in a transition, which has all its way to go: from the
+// compositor's white, it would be over at once.
+auto shut_down_once_warm(World& world) -> event::Task<daemon::Shutdown> {
     co_await world.buses[0].name_requested(1);
+    co_await apply_temperature(world.buses[0], 3400, 0);
+    co_await until_both_show(world, 3400);
     co_return daemon::Shutdown::transition;
 }
 
@@ -892,14 +877,28 @@ TEST(Daemon, LeavesTheBusBeforeTransitioningBack) {
     bool left = false;
     const auto start = std::chrono::steady_clock::now();
     const auto outcome = world.run(
-        {.temperature = color::Temperature(3400), .transition = std::chrono::seconds(20)},
-        shut_down_once_on_the_bus(world),
+        {.transition = std::chrono::seconds(20)},
+        shut_down_once_warm(world),
         hurry_once_off_the_bus(world, left)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_TRUE(left);
     // Still on the bus, it would take changes that retarget the transition
     // back, and only leave once the 20 s were up.
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
+}
+
+TEST(Daemon, ASecondSignalCutsTheTransitionBackShort) {
+    World world;
+    const auto start = std::chrono::steady_clock::now();
+    const auto outcome = world.run(
+        {.transition = std::chrono::seconds(20)},
+        shut_down_once_warm(world),
+        hurry_soon()
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(world.compositor.gamma_controls(), 0);
+    // Nowhere near the transition's 20 s.
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
 }
 

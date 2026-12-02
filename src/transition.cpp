@@ -120,6 +120,12 @@ auto Driver::move_to(const backend::Look& target, std::chrono::milliseconds dura
         wake();
         return;
     }
+    // A move of less than a step shows nothing on the way, only the jump at
+    // its end, so the wait would hold the outputs for nothing: as when
+    // giving them back from 6500 K.
+    if (std::abs(mired(temperature_of(target)) - mired(temperature_of(shown_))) < step_) {
+        duration = std::chrono::milliseconds(0);
+    }
     const auto now = Clock::now();
     // A transition already on its way to `target` that arrives within
     // `duration` carries on: restarting it would only slow it down, and a

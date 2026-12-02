@@ -337,6 +337,33 @@ TEST(Driver, AnInstantRequestForItsTargetEndsTheTransition) {
     EXPECT_EQ(world.recorder.applied.back(), look(2500));
 }
 
+TEST(Driver, MovesOfLessThanAStepHappenAtOnce) {
+    World world;
+    world.driver.request(look(4000), 0ms);
+    // 250 to 247.5 mired: nothing to show on the way.
+    world.driver.request(look(4040), 1000ms);
+    const auto ends = world.driver.ends();
+    EXPECT_TRUE(!ends || *ends <= Clock::now());
+
+    // 250 to 246.3 mired: a step or more takes its time.
+    world.driver.request(look(4060), 1000ms);
+    const auto moving = world.driver.ends();
+    ASSERT_TRUE(moving.has_value());
+    EXPECT_GT(*moving, Clock::now() + 500ms);
+}
+
+TEST(Driver, GivesTheOutputsBackAtOnceFromTheDisplaysOwnWhite) {
+    World world;
+    world.driver.request(look(6500), 0ms);
+    // Identity looks the same as 6500 K: only the controls change.
+    world.driver.request(backend::Look{}, 1000ms);
+    const auto ends = world.driver.ends();
+    EXPECT_TRUE(!ends || *ends <= Clock::now());
+
+    world.run(until_finished(world.driver));
+    EXPECT_EQ(world.recorder.applied.back(), backend::Look{});
+}
+
 auto request_three_times(World& world) -> event::Task<> {
     world.driver.request(look(2500), 200ms);
     world.driver.request(look(2500), 200ms);

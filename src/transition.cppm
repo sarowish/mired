@@ -130,7 +130,8 @@ struct Screen {
 // one, at most once per `interval`, and never while the compositor still
 // has the last one, so a compositor that's slow to take ramps gets them no
 // faster than it can. The target goes out at the end, and instant requests
-// as soon as those last two allow.
+// as soon as those last two allow. A move of less than a step goes out as
+// an instant one.
 class Driver {
 public:
     explicit Driver(
@@ -144,7 +145,8 @@ public:
     auto operator=(const Driver&) -> Driver& = delete;
 
     // Moves the outputs to `target`, over `duration` from the last frame
-    // sent; 0 changes them at once. If the outputs show `target` already,
+    // sent; 0 changes them at once, as does a move of less than a step,
+    // identity counting as 6500 K. If the outputs show `target` already,
     // any transition still on its way is called off. A transition already
     // headed for `target` carries on if it gets there within `duration`;
     // otherwise the outputs start again from the last frame sent, so no
