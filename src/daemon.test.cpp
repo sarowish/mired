@@ -2,8 +2,6 @@
 #include <errno.h>
 #include <gtest/gtest.h>
 
-#include "dbus/sd-bus.h"
-
 import std;
 import mired.backend;
 import mired.color;
@@ -539,42 +537,20 @@ TEST(Backoff, GrowsLikeGrpcsUpToTheLongestWait) {
 
 // Calls to mired's object, from a bus daemon it's connected to.
 
-auto control_call(
-    test::BusDaemon& bus,
-    const char* interface,
-    const char* member
-) -> dbus::Message {
-    auto message = dbus::method_call(
-        bus.bus().get(),
-        test::BusDaemon::client_name,
-        control::object_path,
-        interface,
-        member
-    );
-    EXPECT_TRUE(message.has_value());
-    return std::move(*message);
+using Interface = control::Interface;
+
+auto mired() -> dbus::Target {
+    return {.destination = test::BusDaemon::client_name, .path = control::object_path};
 }
 
-auto set(test::BusDaemon& bus, const char* property, test::Value value) -> event::Task<> {
-    auto message = control_call(bus, "org.freedesktop.DBus.Properties", "Set");
-    EXPECT_GE(sd_bus_message_append(message.get(), "ss", control::bus_name, property), 0);
-    EXPECT_GE(test::append_variant(message.get(), value), 0);
-    auto reply = co_await event::into_result(dbus::call(std::move(message)));
-    if (!reply) {
-        co_yield ex::with_error(std::move(reply).error());
-    }
+template <std::meta::info Getter>
+auto get(test::BusDaemon& bus) {
+    return dbus::get<Getter>(bus.bus(), mired());
 }
 
-auto get(test::BusDaemon& bus, const char* property) -> event::Task<test::Value> {
-    auto message = control_call(bus, "org.freedesktop.DBus.Properties", "Get");
-    EXPECT_GE(sd_bus_message_append(message.get(), "ss", control::bus_name, property), 0);
-    auto reply = co_await event::into_result(dbus::call(std::move(message)));
-    if (!reply) {
-        co_yield ex::with_error(std::move(reply).error());
-    }
-    auto value = test::read_variant(reply->get());
-    EXPECT_TRUE(value.has_value());
-    co_return value.value_or(test::Value{});
+template <std::meta::info Getter, typename Value>
+auto set(test::BusDaemon& bus, Value value) {
+    return dbus::set<Getter>(bus.bus(), mired(), std::move(value));
 }
 
 auto adjust(
@@ -582,27 +558,11 @@ auto adjust(
     std::int32_t delta,
     std::int32_t duration_ms = -1
 ) -> event::Task<std::uint32_t> {
-    auto message = control_call(bus, control::bus_name, "AdjustTemperature");
-    EXPECT_GE(sd_bus_message_append(message.get(), "ii", delta, duration_ms), 0);
-    auto reply = co_await event::into_result(dbus::call(std::move(message)));
-    if (!reply) {
-        co_yield ex::with_error(std::move(reply).error());
-    }
-    std::uint32_t kelvin = 0;
-    EXPECT_GT(sd_bus_message_read(reply->get(), "u", &kelvin), 0);
-    co_return kelvin;
+    return dbus::call<^^Interface::adjust_temperature>(bus.bus(), mired(), delta, duration_ms);
 }
 
 auto toggle_identity(test::BusDaemon& bus, std::int32_t duration_ms) -> event::Task<bool> {
-    auto message = control_call(bus, control::bus_name, "ToggleIdentity");
-    EXPECT_GE(sd_bus_message_append(message.get(), "i", duration_ms), 0);
-    auto reply = co_await event::into_result(dbus::call(std::move(message)));
-    if (!reply) {
-        co_yield ex::with_error(std::move(reply).error());
-    }
-    int identity = 0;
-    EXPECT_GT(sd_bus_message_read(reply->get(), "b", &identity), 0);
-    co_return identity != 0;
+    return dbus::call<^^Interface::toggle_identity>(bus.bus(), mired(), duration_ms);
 }
 
 auto apply_temperature(
@@ -610,12 +570,7 @@ auto apply_temperature(
     std::uint32_t kelvin,
     std::int32_t duration_ms
 ) -> event::Task<> {
-    auto message = control_call(bus, control::bus_name, "ApplyTemperature");
-    EXPECT_GE(sd_bus_message_append(message.get(), "ui", kelvin, duration_ms), 0);
-    auto reply = co_await event::into_result(dbus::call(std::move(message)));
-    if (!reply) {
-        co_yield ex::with_error(std::move(reply).error());
-    }
+    return dbus::call<^^Interface::apply_temperature>(bus.bus(), mired(), kelvin, duration_ms);
 }
 
 auto apply_identity(
@@ -623,12 +578,7 @@ auto apply_identity(
     bool identity,
     std::int32_t duration_ms
 ) -> event::Task<> {
-    auto message = control_call(bus, control::bus_name, "ApplyIdentity");
-    EXPECT_GE(sd_bus_message_append(message.get(), "bi", identity, duration_ms), 0);
-    auto reply = co_await event::into_result(dbus::call(std::move(message)));
-    if (!reply) {
-        co_yield ex::with_error(std::move(reply).error());
-    }
+    return dbus::call<^^Interface::apply_identity>(bus.bus(), mired(), identity, duration_ms);
 }
 
 // Two roundtrips: for the gamma controls a change takes, then the uploads
@@ -640,7 +590,7 @@ auto settle(wayland::Connection& connection) -> event::Task<> {
 
 auto set_temperature(World& world) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
-    co_await set(world.buses[0], "Temperature", std::uint32_t{4000});
+    co_await set<^^Interface::temperature>(world.buses[0], std::uint32_t{4000});
     co_await settle(world.connection);
     co_await world.buses[0].changes_arrived(1);
 }
@@ -675,7 +625,7 @@ auto adjust_past_both_ends(World& world, std::vector<std::uint32_t>& answers) ->
     co_await world.buses[0].name_requested(1);
     answers.push_back(co_await adjust(world.buses[0], -5000));
     answers.push_back(co_await adjust(world.buses[0], 30'000));
-    answers.push_back(std::get<std::uint32_t>(co_await get(world.buses[0], "Temperature")));
+    answers.push_back(co_await get<^^Interface::temperature>(world.buses[0]));
 }
 
 TEST(Daemon, AdjustTemperatureStopsAtTheSupportedRange) {
@@ -690,9 +640,9 @@ TEST(Daemon, AdjustTemperatureStopsAtTheSupportedRange) {
 auto toggle_twice(World& world, std::vector<bool>& answers) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     answers.push_back(co_await toggle_identity(world.buses[0], 0));
-    answers.push_back(std::get<bool>(co_await get(world.buses[0], "Identity")));
+    answers.push_back(co_await get<^^Interface::identity>(world.buses[0]));
     answers.push_back(co_await toggle_identity(world.buses[0], 0));
-    answers.push_back(std::get<bool>(co_await get(world.buses[0], "Identity")));
+    answers.push_back(co_await get<^^Interface::identity>(world.buses[0]));
 }
 
 TEST(Daemon, ToggleIdentityFlipsItAndReturnsTheNewValue) {
@@ -705,9 +655,9 @@ TEST(Daemon, ToggleIdentityFlipsItAndReturnsTheNewValue) {
     EXPECT_EQ(answers, (std::vector{true, true, false, false}));
 }
 
-auto turn_identity_on(World& world, int& controls, test::Value& temperature) -> event::Task<> {
+auto turn_identity_on(World& world, int& controls, std::uint32_t& temperature) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
-    co_await set(world.buses[0], "Identity", true);
+    co_await set<^^Interface::identity>(world.buses[0], true);
     // An instant change still waits for the next frame, if one went out
     // less than a frame interval ago.
     co_await until(
@@ -716,42 +666,43 @@ auto turn_identity_on(World& world, int& controls, test::Value& temperature) -> 
         std::chrono::milliseconds(1000)
     );
     controls = world.compositor.gamma_controls();
-    temperature = co_await get(world.buses[0], "Temperature");
+    temperature = co_await get<^^Interface::temperature>(world.buses[0]);
 }
 
 TEST(Daemon, IdentityGivesTheOutputsBackAndKeepsTheTemperature) {
     World world;
     int controls = -1;
-    test::Value temperature;
+    std::uint32_t temperature = 0;
     const auto outcome = world.run(
         {.temperature = color::Temperature(3400), .transition = instant},
         turn_identity_on(world, controls, temperature)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_EQ(controls, 0);
-    EXPECT_EQ(temperature, test::Value(std::uint32_t{3400}));
+    EXPECT_EQ(temperature, 3400u);
 }
 
 auto set_out_of_range(
     World& world,
     std::optional<err::Error>& refusal,
-    test::Value& temperature
+    std::uint32_t& temperature
 ) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
-    auto refused =
-        co_await event::into_result(set(world.buses[0], "Temperature", std::uint32_t{500}));
+    auto refused = co_await event::into_result(
+        set<^^Interface::temperature>(world.buses[0], std::uint32_t{500})
+    );
     if (refused) {
         ADD_FAILURE() << "500 K was accepted";
     } else {
         refusal = std::move(refused).error();
     }
-    temperature = co_await get(world.buses[0], "Temperature");
+    temperature = co_await get<^^Interface::temperature>(world.buses[0]);
 }
 
 TEST(Daemon, AnOutOfRangeTemperatureIsRefused) {
     World world;
     std::optional<err::Error> refusal;
-    test::Value temperature;
+    std::uint32_t temperature = 0;
     const auto outcome = world.run(
         {.temperature = color::Temperature(3400)},
         set_out_of_range(world, refusal, temperature)
@@ -761,15 +712,15 @@ TEST(Daemon, AnOutOfRangeTemperatureIsRefused) {
     const auto* failed = refusal->as<dbus::CallFailed>();
     ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
     EXPECT_EQ(failed->error, "io.github.sarowish.Mired1.Error.TemperatureOutOfRange");
-    EXPECT_EQ(temperature, test::Value(std::uint32_t{3400}));
+    EXPECT_EQ(temperature, 3400u);
 }
 
 auto apply_with_duration(
     World& world,
     std::int32_t duration_ms,
     std::vector<err::Error>& refusals,
-    test::Value& temperature,
-    test::Value& identity
+    std::uint32_t& temperature,
+    bool& identity
 ) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     auto applied =
@@ -781,15 +732,15 @@ auto apply_with_duration(
     if (!toggled) {
         refusals.push_back(std::move(toggled).error());
     }
-    temperature = co_await get(world.buses[0], "Temperature");
-    identity = co_await get(world.buses[0], "Identity");
+    temperature = co_await get<^^Interface::temperature>(world.buses[0]);
+    identity = co_await get<^^Interface::identity>(world.buses[0]);
 }
 
 TEST(Daemon, DurationsBelowMinus1AreRefused) {
     World world;
     std::vector<err::Error> refusals;
-    test::Value temperature;
-    test::Value identity;
+    std::uint32_t temperature = 0;
+    bool identity = false;
     const auto outcome = world.run(
         {.temperature = color::Temperature(3400)},
         apply_with_duration(world, -2, refusals, temperature, identity)
@@ -802,8 +753,8 @@ TEST(Daemon, DurationsBelowMinus1AreRefused) {
         EXPECT_EQ(failed->error, "io.github.sarowish.Mired1.Error.InvalidDuration");
     }
     // Neither changed anything.
-    EXPECT_EQ(temperature, test::Value(std::uint32_t{3400}));
-    EXPECT_EQ(identity, test::Value(false));
+    EXPECT_EQ(temperature, 3400u);
+    EXPECT_FALSE(identity);
 }
 
 auto apply_at_once_then_settle(World& world) -> event::Task<> {
@@ -826,7 +777,7 @@ TEST(Daemon, ADurationOf0ChangesTheOutputsAtOnce) {
 
 auto set_then_settle(World& world, std::vector<test::Upload>& uploads) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
-    co_await set(world.buses[0], "Temperature", std::uint32_t{4000});
+    co_await set<^^Interface::temperature>(world.buses[0], std::uint32_t{4000});
     co_await settle(world.connection);
     uploads = world.compositor.uploads();
 }
@@ -944,7 +895,9 @@ auto shut_down_once_warm(World& world) -> event::Task<daemon::Shutdown> {
 // As the second signal: once calls to mired fail, so it's off the bus.
 auto hurry_once_off_the_bus(World& world, bool& left) -> event::Task<> {
     while (true) {
-        if (auto got = co_await event::into_result(get(world.buses[0], "Temperature")); !got) {
+        if (auto got = co_await event::into_result(get<^^Interface::temperature>(world.buses[0]));
+            !got)
+        {
             break;
         }
         co_await event::sleep_until(
@@ -988,7 +941,7 @@ auto lose_then_repeat(World& world, int& controls) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     world.compositor.fail_gamma_control("DP-1");
     co_await settle(world.connection);
-    co_await set(world.buses[0], "Temperature", std::uint32_t{3400});
+    co_await set<^^Interface::temperature>(world.buses[0], std::uint32_t{3400});
     co_await settle(world.connection);
     controls = world.compositor.gamma_controls();
 }
@@ -1004,21 +957,21 @@ TEST(Daemon, RequestingTheSameTemperatureAgainTakesBackALostOutput) {
     EXPECT_EQ(controls, 2);
 }
 
-auto lose_the_bus(World& world, test::Value& temperature) -> event::Task<> {
+auto lose_the_bus(World& world, std::uint32_t& temperature) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     world.buses[0].disconnect();
     co_await world.buses[1].name_requested(1);
-    temperature = co_await get(world.buses[1], "Temperature");
+    temperature = co_await get<^^Interface::temperature>(world.buses[1]);
 }
 
 TEST(Daemon, ReconnectsAfterLosingTheBus) {
     World world;
-    test::Value temperature;
+    std::uint32_t temperature = 0;
     const auto outcome =
         world.run({.temperature = color::Temperature(3400)}, lose_the_bus(world, temperature));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     // The object is back, and the name was asked for again.
-    EXPECT_EQ(temperature, test::Value(std::uint32_t{3400}));
+    EXPECT_EQ(temperature, 3400u);
     EXPECT_EQ(world.buses[1].name_requests().size(), 1u);
     EXPECT_EQ(world.warnings(), 1u);
 }

@@ -710,4 +710,160 @@ TEST(Object, IntrospectionNamesMethodArguments) {
 }
 #endif
 
+// Clients.
+
+// The LampWorld's lamp, as the daemon's end calls it.
+auto lamp_target() -> dbus::Target {
+    return {.destination = test::BusDaemon::client_name, .path = "/lamp"};
+}
+
+auto call_each(
+    test::BusDaemon& daemon,
+    std::uint32_t& adjusted,
+    std::optional<err::Error>& refusal
+) -> event::Task<> {
+    adjusted = co_await dbus::call<^^Lamp::adjust_temperature>(daemon.bus(), lamp_target(), -500);
+    auto refused = co_await event::into_result(
+        dbus::call<^^Lamp::adjust_temperature>(daemon.bus(), lamp_target(), 100'000)
+    );
+    if (!refused) {
+        refusal = std::move(refused).error();
+    }
+    co_await dbus::call<^^Lamp::reset>(daemon.bus(), lamp_target());
+}
+
+TEST(Client, CallsMethodsAsTheirDeclarationsSay) {
+    LampWorld world;
+    std::uint32_t adjusted = 0;
+    std::optional<err::Error> refusal;
+    const auto outcome = world.run(call_each(world.daemon, adjusted, refusal));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(adjusted, 6000u);
+    ASSERT_TRUE(refusal.has_value());
+    const auto* failed = refusal->as<dbus::CallFailed>();
+    ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
+    EXPECT_EQ(failed->error, "io.example.Lamp.Error.OutOfRange");
+    // Reset, which returns nothing, ran.
+    EXPECT_EQ(world.lamp.kelvin, 6500u);
+    EXPECT_TRUE(world.lamp.off);
+}
+
+struct Read {
+    std::uint32_t temperature = 0;
+    bool identity = false;
+    std::string name;
+};
+
+auto get_and_set(
+    test::BusDaemon& daemon,
+    Read& before,
+    std::optional<err::Error>& refusal
+) -> event::Task<> {
+    before.temperature = co_await dbus::get<^^Lamp::temperature>(daemon.bus(), lamp_target());
+    before.identity = co_await dbus::get<^^Lamp::identity>(daemon.bus(), lamp_target());
+    before.name = co_await dbus::get<^^Lamp::name>(daemon.bus(), lamp_target());
+    co_await dbus::set<^^Lamp::temperature>(daemon.bus(), lamp_target(), 4000);
+    auto refused = co_await event::into_result(
+        dbus::set<^^Lamp::temperature>(daemon.bus(), lamp_target(), 500)
+    );
+    if (!refused) {
+        refusal = std::move(refused).error();
+    }
+}
+
+TEST(Client, GetsAndSetsPropertiesAsTheirDeclarationsSay) {
+    LampWorld world;
+    world.lamp.kelvin = 4500;
+    world.lamp.off = false;
+    Read before;
+    std::optional<err::Error> refusal;
+    const auto outcome = world.run(get_and_set(world.daemon, before, refusal));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(before.temperature, 4500u);
+    EXPECT_FALSE(before.identity);
+    EXPECT_EQ(before.name, "desk");
+    EXPECT_EQ(world.lamp.kelvin, 4000u);
+    ASSERT_TRUE(refusal.has_value());
+    const auto* failed = refusal->as<dbus::CallFailed>();
+    ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
+    EXPECT_EQ(failed->error, "io.example.Lamp.Error.OutOfRange");
+}
+
+// io.example.Lamp as a client built from another declaration would see it:
+// the same names, other types.
+class [[=dbus::interface("io.example.Lamp")]]
+OtherLamp {
+public:
+    virtual ~OtherLamp() = default;
+
+    [[=dbus::property]]
+    virtual auto temperature() const -> std::string = 0;
+
+    [[=dbus::method,
+      =dbus::returns("temperature")]]
+    virtual auto adjust_temperature(std::int32_t delta) -> err::Result<std::string> = 0;
+};
+
+auto call_as_another(test::BusDaemon& daemon, std::vector<err::Error>& failures) -> event::Task<> {
+    auto adjusted = co_await event::into_result(
+        dbus::call<^^OtherLamp::adjust_temperature>(daemon.bus(), lamp_target(), -500)
+    );
+    if (!adjusted) {
+        failures.push_back(std::move(adjusted).error());
+    }
+    auto got = co_await event::into_result(
+        dbus::get<^^OtherLamp::temperature>(daemon.bus(), lamp_target())
+    );
+    if (!got) {
+        failures.push_back(std::move(got).error());
+    }
+}
+
+TEST(Client, AReplyOfAnotherTypeFailsInsteadOfBeingMisread) {
+    LampWorld world;
+    std::vector<err::Error> failures;
+    const auto outcome = world.run(call_as_another(world.daemon, failures));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    ASSERT_EQ(failures.size(), 2u);
+    EXPECT_EQ(
+        std::format("{}", failures[0]),
+        R"(io.example.Lamp.AdjustTemperature answered with "u", not "s")"
+    );
+    EXPECT_EQ(
+        std::format("{}", failures[1]),
+        R"x(io.example.Lamp.Temperature answered with "v(u)", not "v(s)")x"
+    );
+}
+
+// Answers whether the call it's answering may start a service.
+class [[=dbus::interface("io.example.Probe")]]
+Probe {
+public:
+    sd_bus* bus = nullptr;
+
+    [[=dbus::method,
+      =dbus::returns("start")]]
+    auto auto_start() -> bool {
+        return sd_bus_message_get_auto_start(sd_bus_get_current_message(bus)) > 0;
+    }
+};
+
+auto ask_both_ways(test::BusDaemon& daemon, std::vector<bool>& answers) -> event::Task<> {
+    dbus::Target target{.destination = test::BusDaemon::client_name, .path = "/probe"};
+    answers.push_back(co_await dbus::call<^^Probe::auto_start>(daemon.bus(), target));
+    target.start = false;
+    answers.push_back(co_await dbus::call<^^Probe::auto_start>(daemon.bus(), target));
+}
+
+TEST(Client, CallsMayStartTheServiceUnlessTheTargetSaysNot) {
+    World world;
+    Probe probe{.bus = world.bus.get()};
+    auto object = dbus::Object<Probe>::add(world.bus, "/probe", probe);
+    ASSERT_TRUE(object.has_value()) << std::format("{}", object.error());
+    std::vector<bool> answers;
+    const auto outcome = world.run(ask_both_ways(world.daemon, answers));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(answers, (std::vector{true, false}));
+}
+
 } // namespace

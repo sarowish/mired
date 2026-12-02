@@ -82,6 +82,27 @@ CallFailed {
     std::string message;
 };
 
+// A reply didn't have the type the caller's declaration of the member
+// says, as when client and object were built from different declarations.
+struct [[=err::display("{member} answered with \"{got}\", not \"{expected}\"")]]
+UnexpectedReply {
+    // interface.Member, the method or property called.
+    std::string member;
+    // D-Bus signatures.
+    std::string expected;
+    std::string got;
+};
+
+// Where call(), get() and set() go: the object at `path` of the connection
+// that owns `destination`.
+struct Target {
+    std::string destination;
+    std::string path;
+    // Whether the bus may start `destination`'s service, if nothing owns the
+    // name, to deliver the call (D-Bus activation).
+    bool start = true;
+};
+
 struct UnrefMessage {
     auto operator()(sd_bus_message* message) const noexcept -> void {
         sd_bus_message_unref(message);
@@ -831,7 +852,8 @@ inline constexpr auto vtable = [] {
         table{};
     std::size_t entry = 0;
     table[entry++] = sd_bus_vtable SD_BUS_VTABLE_START(0);
-    std::size_t index = 0;
+    // Unused for an interface with no members: the loops expand to nothing.
+    [[maybe_unused]] std::size_t index = 0;
     template for (constexpr auto function : method_functions<T>) {
         const auto& text = method_texts<T>[index++];
 #if defined(SD_BUS_METHOD_WITH_NAMES)
@@ -885,7 +907,8 @@ inline constexpr auto vtable = [] {
 template <typename T>
 inline constexpr auto property_reads = [] {
     std::array<PropertyRead, property_functions<T>.size()> reads{};
-    std::size_t index = 0;
+    // Unused for an interface with no properties: the loop expands to nothing.
+    [[maybe_unused]] std::size_t index = 0;
     template for (constexpr auto getter : property_functions<T>) {
         reads[index] = {
             .name = property_texts<T>[index].member.text,
@@ -929,5 +952,203 @@ private:
 
     std::unique_ptr<Registration, DeleteRegistration> registration_;
 };
+
+} // namespace mired::dbus
+
+namespace mired::dbus {
+
+// A method call to `member` of `interface` on `target`'s object, sent with
+// or without auto-start as `target` says.
+auto call_to(
+    Bus& bus,
+    const Target& target,
+    const char* interface,
+    const char* member
+) -> err::Result<Message>;
+
+// sd-bus's `call` failing with `result`, a negative errno.
+auto failure(const char* call, int result) -> err::Error;
+
+// Fails with UnexpectedReply, naming `member`, unless `reply`'s signature
+// is `expected`.
+auto check_reply(
+    sd_bus_message* reply,
+    std::string_view member,
+    std::string_view expected
+) -> err::Result<void>;
+
+// Enters the variant that is `reply`'s value, failing with UnexpectedReply,
+// naming `member`, unless it holds a value of signature `expected`.
+auto enter_variant(
+    sd_bus_message* reply,
+    std::string_view member,
+    std::string_view expected
+) -> err::Result<void>;
+
+// The class whose member `member` is.
+template <std::meta::info Member>
+using InterfaceOf = typename[:std::meta::parent_of(Member):];
+
+// What calling `Function` takes and returns.
+template <std::meta::info Function>
+using Arguments = typename[:std::meta::substitute(^^std::tuple, argument_types(Function)):];
+
+template <std::meta::info Function>
+using Returned = typename[:returned_value(std::meta::return_type_of(Function)):];
+
+template <std::meta::info Getter>
+using PropertyType = std::remove_cvref_t<typename[:std::meta::return_type_of(Getter):]>;
+
+template <std::meta::info Member>
+consteval auto check_member(std::meta::info annotation) -> bool {
+    return !std::meta::annotations_of_with_type(Member, annotation).empty();
+}
+
+template <std::meta::info Function>
+inline constexpr auto client_method_text = method_text(Function);
+
+template <std::meta::info Getter>
+inline constexpr auto client_property_text = property_text(Getter);
+
+template <std::meta::info Function>
+auto send(
+    Bus& bus,
+    Target target,
+    Arguments<Function> arguments
+) -> event::Task<Returned<Function>> {
+    using T = InterfaceOf<Function>;
+    const char* interface = interface_name<T>.name.text;
+    const auto& text = client_method_text<Function>;
+    auto message = call_to(bus, target, interface, text.member.text);
+    if (!message) {
+        co_yield ex::with_error(std::move(message).error());
+    }
+    int status = 0;
+    std::apply(
+        [&](const auto&... argument) {
+            ((status = status < 0 ? status : append(message->get(), argument)), ...);
+        },
+        arguments
+    );
+    if (status < 0) {
+        co_yield ex::with_error(failure("sd_bus_message_append", status));
+    }
+    auto reply = co_await event::into_result(call(std::move(*message)));
+    if (!reply) {
+        co_yield ex::with_error(std::move(reply).error());
+    }
+    const auto member = std::format("{}.{}", interface, text.member.view());
+    if (auto checked = check_reply(reply->get(), member, text.result.view()); !checked) {
+        co_yield ex::with_error(std::move(checked).error());
+    }
+    if constexpr (!std::is_void_v<Returned<Function>>) {
+        Returned<Function> value{};
+        if (const int result = read(reply->get(), value); result < 0) {
+            co_yield ex::with_error(failure("sd_bus_message_read", result));
+        }
+        co_return value;
+    }
+}
+
+} // namespace mired::dbus
+
+export namespace mired::dbus {
+
+// Calls `Function`, a dbus::method of an annotated interface, on `target`'s
+// object, and completes with what it returns. Its interface and member
+// names, and the types of its arguments and value, all come from its
+// declaration; `arguments` convert to its parameters as for a C++ call:
+//
+//     auto kelvin = co_await dbus::call<^^Lamp::adjust_temperature>(bus, target, -500);
+//
+// Fails with CallFailed if the object answers with an error, as when the
+// member fails, or if no answer comes; and with UnexpectedReply if the
+// answer isn't of the type the declaration says. The bus's run() has to be
+// running.
+template <std::meta::info Function, typename... Values>
+    requires std::constructible_from<Arguments<Function>, Values...>
+auto call(Bus& bus, Target target, Values&&... arguments) -> event::Task<Returned<Function>> {
+    static_assert(check_member<Function>(^^Method), "call takes a dbus::method");
+    static_assert(check_interface<InterfaceOf<Function>>().empty());
+    // Converted here, not in the coroutine, which would keep references to
+    // temporaries that are gone by the time it runs.
+    return send<Function>(
+        bus,
+        std::move(target),
+        Arguments<Function>(std::forward<Values>(arguments)...)
+    );
+}
+
+// Reads the property `Getter`, a dbus::property of an annotated interface,
+// from `target`'s object, as call() calls methods.
+template <std::meta::info Getter>
+auto get(Bus& bus, Target target) -> event::Task<PropertyType<Getter>> {
+    static_assert(check_member<Getter>(^^Property), "get takes a dbus::property");
+    static_assert(check_interface<InterfaceOf<Getter>>().empty());
+    const char* interface = interface_name<InterfaceOf<Getter>>.name.text;
+    const auto& text = client_property_text<Getter>;
+    auto message = call_to(bus, target, "org.freedesktop.DBus.Properties", "Get");
+    if (!message) {
+        co_yield ex::with_error(std::move(message).error());
+    }
+    if (const int result = sd_bus_message_append(message->get(), "ss", interface, text.member.text);
+        result < 0)
+    {
+        co_yield ex::with_error(failure("sd_bus_message_append", result));
+    }
+    auto reply = co_await event::into_result(call(std::move(*message)));
+    if (!reply) {
+        co_yield ex::with_error(std::move(reply).error());
+    }
+    const auto member = std::format("{}.{}", interface, text.member.view());
+    if (auto entered = enter_variant(reply->get(), member, text.signature.view()); !entered) {
+        co_yield ex::with_error(std::move(entered).error());
+    }
+    PropertyType<Getter> value{};
+    if (const int result = read(reply->get(), value); result < 0) {
+        co_yield ex::with_error(failure("sd_bus_message_read", result));
+    }
+    co_return value;
+}
+
+// Writes `value` to the property `Getter` of `target`'s object, which has
+// to have a setter, as call() calls methods.
+template <std::meta::info Getter>
+auto set(Bus& bus, Target target, PropertyType<Getter> value) -> event::Task<> {
+    static_assert(check_member<Getter>(^^Property), "set takes a dbus::property");
+    static_assert(
+        setter_of(std::meta::parent_of(Getter), Getter) != std::meta::info{},
+        "set takes a property with a setter"
+    );
+    static_assert(check_interface<InterfaceOf<Getter>>().empty());
+    const char* interface = interface_name<InterfaceOf<Getter>>.name.text;
+    const auto& text = client_property_text<Getter>;
+    auto message = call_to(bus, target, "org.freedesktop.DBus.Properties", "Set");
+    if (!message) {
+        co_yield ex::with_error(std::move(message).error());
+    }
+    sd_bus_message* raw = message->get();
+    int result = sd_bus_message_append(raw, "ss", interface, text.member.text);
+    if (result >= 0) {
+        result = sd_bus_message_open_container(raw, 'v', text.signature.text);
+    }
+    if (result >= 0) {
+        result = append(raw, value);
+    }
+    if (result >= 0) {
+        result = sd_bus_message_close_container(raw);
+    }
+    if (result < 0) {
+        co_yield ex::with_error(failure("sd_bus_message_append", result));
+    }
+    auto reply = co_await event::into_result(call(std::move(*message)));
+    if (!reply) {
+        co_yield ex::with_error(std::move(reply).error());
+    }
+    const auto member = std::format("{}.{}", interface, text.member.view());
+    if (auto checked = check_reply(reply->get(), member, ""); !checked) {
+        co_yield ex::with_error(std::move(checked).error());
+    }
+}
 
 } // namespace mired::dbus

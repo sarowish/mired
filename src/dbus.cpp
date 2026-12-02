@@ -424,4 +424,75 @@ auto Bus::request_name(std::string name) -> event::Task<> {
     }
 }
 
+auto call_to(
+    Bus& bus,
+    const Target& target,
+    const char* interface,
+    const char* member
+) -> err::Result<Message> {
+    auto message =
+        method_call(bus.get(), target.destination.c_str(), target.path.c_str(), interface, member);
+    if (!message) {
+        return message;
+    }
+    if (!target.start) {
+        if (const int result = sd_bus_message_set_auto_start(message->get(), 0); result < 0) {
+            return std::unexpected(failure("sd_bus_message_set_auto_start", result));
+        }
+    }
+    return message;
+}
+
+auto failure(const char* call, int result) -> err::Error {
+    return err::Error(err::SystemCallFailed{.call = call, .code = code(result)});
+}
+
+auto check_reply(
+    sd_bus_message* reply,
+    std::string_view member,
+    std::string_view expected
+) -> err::Result<void> {
+    const char* signature = sd_bus_message_get_signature(reply, 1);
+    const std::string_view got = signature != nullptr ? signature : "";
+    if (got != expected) {
+        return err::fail(
+            UnexpectedReply{
+                .member = std::string(member),
+                .expected = std::string(expected),
+                .got = std::string(got),
+            }
+        );
+    }
+    return {};
+}
+
+auto enter_variant(
+    sd_bus_message* reply,
+    std::string_view member,
+    std::string_view expected
+) -> err::Result<void> {
+    char type = 0;
+    const char* contents = nullptr;
+    const int peeked = sd_bus_message_peek_type(reply, &type, &contents);
+    if (peeked < 0) {
+        return std::unexpected(failure("sd_bus_message_peek_type", peeked));
+    }
+    const std::string_view held = type == 'v' && contents != nullptr ? contents : "";
+    if (peeked == 0 || type != 'v' || held != expected) {
+        const char* signature = sd_bus_message_get_signature(reply, 1);
+        return err::fail(
+            UnexpectedReply{
+                .member = std::string(member),
+                .expected = std::format("v({})", expected),
+                .got = type == 'v' ? std::format("v({})", held)
+                                   : std::string(signature != nullptr ? signature : ""),
+            }
+        );
+    }
+    if (const int result = sd_bus_message_enter_container(reply, 'v', contents); result < 0) {
+        return std::unexpected(failure("sd_bus_message_enter_container", result));
+    }
+    return {};
+}
+
 } // namespace mired::dbus
