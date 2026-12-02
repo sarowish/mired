@@ -35,6 +35,8 @@ struct Compositor::State {
     ReadStyle style = ReadStyle::niri;
     wl_resource* last_output = nullptr;
     int released = 0;
+    // Stopped by freeze().
+    ex::inplace_stop_source frozen;
 };
 
 namespace {
@@ -194,6 +196,23 @@ auto bind_gamma_manager(
     wl_resource_set_implementation(resource, &gamma_manager_requests, data, nullptr);
 }
 
+// Handles the client's requests and sends it events, until stopped.
+auto serve(wl_display* display) -> event::Task<> {
+    wl_event_loop* loop = wl_display_get_event_loop(display);
+    const auto scheduler = co_await ex::read_env(ex::get_scheduler);
+    const event::BeforeWait flush(scheduler, display, [](void* context) noexcept {
+        wl_display_flush_clients(static_cast<wl_display*>(context));
+    });
+    while (true) {
+        auto ready =
+            co_await event::into_result(event::wait(wl_event_loop_get_fd(loop), event::readable));
+        if (!ready) {
+            co_yield ex::with_error(std::move(ready).error());
+        }
+        wl_event_loop_dispatch(loop, 0);
+    }
+}
+
 } // namespace
 
 Compositor::Compositor() : state_(std::make_unique<State>()) {
@@ -219,20 +238,15 @@ auto Compositor::take_client_fd() -> int {
 }
 
 auto Compositor::run() -> event::Task<> {
-    wl_display* display = state_->display;
-    wl_event_loop* loop = wl_display_get_event_loop(display);
-    const auto scheduler = co_await ex::read_env(ex::get_scheduler);
-    const event::BeforeWait flush(scheduler, display, [](void* context) noexcept {
-        wl_display_flush_clients(static_cast<wl_display*>(context));
-    });
-    while (true) {
-        auto ready =
-            co_await event::into_result(event::wait(wl_event_loop_get_fd(loop), event::readable));
-        if (!ready) {
-            co_yield ex::with_error(std::move(ready).error());
-        }
-        wl_event_loop_dispatch(loop, 0);
+    auto served =
+        co_await event::into_result(event::until_ended(serve(state_->display), state_->frozen));
+    if (!served) {
+        co_yield ex::with_error(std::move(served).error());
     }
+}
+
+auto Compositor::freeze() -> void {
+    state_->frozen.request_stop();
 }
 
 auto Compositor::add_output(OutputSpec spec) -> std::uint32_t {

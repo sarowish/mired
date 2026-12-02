@@ -93,6 +93,8 @@ struct World {
     std::function<err::Result<void>()> on_ready = [] {
         return err::Result<void>{};
     };
+    // How many times mired has said it's ready.
+    int readied = 0;
 
     explicit World(bool gamma_manager = true) : connection(connect(compositor, gamma_manager)) {}
 
@@ -139,6 +141,7 @@ struct World {
             return connect_bus();
         };
         const auto ready = [this] {
+            ++readied;
             return on_ready();
         };
         // Milliseconds, so reconnecting doesn't slow the tests down.
@@ -162,16 +165,30 @@ struct World {
     }
 };
 
-// Shuts down once the starting look has reached the compositor: two
-// roundtrips, for the gamma controls' sizes and then the uploads they cause.
-auto once_applied(
+// Waits, a roundtrip at a time, until `done`, failing the test if `limit`
+// passes first.
+auto until(
     wayland::Connection& connection,
-    test::Compositor& compositor,
-    int& controls
+    std::function<bool()> done,
+    std::chrono::milliseconds limit = std::chrono::milliseconds(10'000)
 ) -> event::Task<> {
-    co_await connection.roundtrip();
-    co_await connection.roundtrip();
-    controls = compositor.gamma_controls();
+    const auto give_up = std::chrono::steady_clock::now() + limit;
+    while (!done() && std::chrono::steady_clock::now() < give_up) {
+        co_await event::sleep_until(
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(5)
+        );
+        co_await connection.roundtrip();
+    }
+    if (!done()) {
+        ADD_FAILURE() << "gave up waiting after " << limit;
+    }
+}
+
+// Shuts down once mired is ready, the starting look's first frame with the
+// compositor, noting how many gamma controls it holds then.
+auto once_ready(World& world, int& controls) -> event::Task<> {
+    co_await until(world.connection, [&world] { return world.readied > 0; });
+    controls = world.compositor.gamma_controls();
 }
 
 TEST(Daemon, PutsTheStartingTemperatureOnEveryOutput) {
@@ -179,7 +196,7 @@ TEST(Daemon, PutsTheStartingTemperatureOnEveryOutput) {
     int controls = 0;
     const auto outcome = world.run(
         {.temperature = color::Temperature(3400), .transition = instant},
-        once_applied(world.connection, world.compositor, controls)
+        once_ready(world, controls)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_EQ(controls, 2);
@@ -201,7 +218,7 @@ TEST(Daemon, WithoutATemperatureTheOutputsKeepTheirGamma) {
         return err::Result<void>{};
     };
     int controls = -1;
-    const auto outcome = world.run({}, once_applied(world.connection, world.compositor, controls));
+    const auto outcome = world.run({}, once_ready(world, controls));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     // Holding a control would keep other tools off the output.
     EXPECT_EQ(controls, 0);
@@ -220,7 +237,7 @@ TEST(Daemon, IsReadyOnceTheTransitionToTheStartingLookHasBegun) {
     int controls = 0;
     const auto outcome = world.run(
         {.temperature = color::Temperature(3400), .transition = endless},
-        once_applied(world.connection, world.compositor, controls)
+        once_ready(world, controls)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     // Once, with both outputs' first frame already there: the compositor's
@@ -230,25 +247,6 @@ TEST(Daemon, IsReadyOnceTheTransitionToTheStartingLookHasBegun) {
     ASSERT_EQ(uploads_when_ready[0].size(), 2u);
     for (const auto& upload : uploads_when_ready[0]) {
         EXPECT_TRUE(shows(upload, ramp_for(6500))) << upload.output;
-    }
-}
-
-// Waits, a roundtrip at a time, until `done`, failing the test if `limit`
-// passes first.
-auto until(
-    wayland::Connection& connection,
-    std::function<bool()> done,
-    std::chrono::milliseconds limit = std::chrono::milliseconds(10'000)
-) -> event::Task<> {
-    const auto give_up = std::chrono::steady_clock::now() + limit;
-    while (!done() && std::chrono::steady_clock::now() < give_up) {
-        co_await event::sleep_until(
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(5)
-        );
-        co_await connection.roundtrip();
-    }
-    if (!done()) {
-        ADD_FAILURE() << "gave up waiting after " << limit;
     }
 }
 
@@ -359,16 +357,65 @@ auto hurry_soon() -> event::Task<> {
     co_await event::sleep_until(std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
 }
 
+auto at_once() -> event::Task<> {
+    co_return;
+}
+
+TEST(Daemon, ASignalBeforeItsReadyEndsTheStartup) {
+    World world;
+    // Already there as mired starts, as a stop while systemd starts it is.
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400), .transition = endless},
+        then_shut_down(at_once(), daemon::Shutdown::transition)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(world.readied, 0);
+    // It never tried to reach the bus.
+    EXPECT_EQ(world.connected, 0u);
+    EXPECT_EQ(world.compositor.gamma_controls(), 0);
+}
+
+TEST(Daemon, ACompositorThatDoesntAnswerCantKeepItFromStopping) {
+    World world;
+    world.compositor.freeze();
+    // The first signal ends the startup, the second the wait for the
+    // compositor to take the gamma back.
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        then_shut_down(at_once(), daemon::Shutdown::transition),
+        hurry_soon()
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(world.readied, 0);
+}
+
+// Once mired is ready, stops the compositor answering, then lets mired shut
+// down at once, as when the session ends.
+auto freeze_once_ready(World& world) -> event::Task<daemon::Shutdown> {
+    int controls = 0;
+    co_await once_ready(world, controls);
+    world.compositor.freeze();
+    co_return daemon::Shutdown::immediate;
+}
+
+TEST(Daemon, ASecondSignalEndsTheWaitForTheCompositorToTakeTheGammaBack) {
+    World world;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        freeze_once_ready(world),
+        hurry_soon()
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+}
+
 TEST(Daemon, FailsWithStatus1WhenItCantSayItsReady) {
     World world;
     world.on_ready = [] -> err::Result<void> {
         return err::fail(err::SystemCallFailed{.call = "send", .code = {ECONNREFUSED}});
     };
     int controls = 0;
-    const auto outcome = world.run(
-        {.temperature = color::Temperature(3400)},
-        once_applied(world.connection, world.compositor, controls)
-    );
+    const auto outcome =
+        world.run({.temperature = color::Temperature(3400)}, once_ready(world, controls));
     ASSERT_FALSE(outcome.has_value());
     EXPECT_TRUE(outcome.error().is<err::SystemCallFailed>()) << std::format("{}", outcome.error());
     EXPECT_EQ(daemon::exit_status(outcome.error()), 1);
@@ -379,10 +426,8 @@ TEST(Daemon, FailsWithStatus1WhenItCantSayItsReady) {
 TEST(Daemon, ShuttingDownGivesEveryOutputsGammaBack) {
     World world;
     int controls = 0;
-    const auto outcome = world.run(
-        {.temperature = color::Temperature(3400)},
-        once_applied(world.connection, world.compositor, controls)
-    );
+    const auto outcome =
+        world.run({.temperature = color::Temperature(3400)}, once_ready(world, controls));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_EQ(controls, 2);
     // Given back before run() returned: the compositor has handled it.
@@ -392,10 +437,8 @@ TEST(Daemon, ShuttingDownGivesEveryOutputsGammaBack) {
 TEST(Daemon, FailsWithStatus3WithoutGammaControl) {
     World world(/*gamma_manager=*/false);
     int controls = 0;
-    const auto outcome = world.run(
-        {.temperature = color::Temperature(3400)},
-        once_applied(world.connection, world.compositor, controls)
-    );
+    const auto outcome =
+        world.run({.temperature = color::Temperature(3400)}, once_ready(world, controls));
     ASSERT_FALSE(outcome.has_value());
     EXPECT_TRUE(outcome.error().is<backend::GammaControlUnsupported>());
     EXPECT_EQ(daemon::exit_status(outcome.error()), 3);
@@ -438,22 +481,18 @@ TEST(Daemon, StopsWhenTheCompositorIsGoneWhileShuttingDown) {
     EXPECT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
 }
 
-// Ends mired's connection with a protocol error.
-auto reject_a_request(
-    wayland::Connection& connection,
-    test::Compositor& compositor
-) -> event::Task<> {
-    co_await connection.roundtrip();
-    compositor.fail_last_output(7);
-    co_await connection.roundtrip();
+// Once mired is ready, ends its connection with a protocol error.
+auto reject_a_request(World& world) -> event::Task<> {
+    int controls = 0;
+    co_await once_ready(world, controls);
+    world.compositor.fail_last_output(7);
+    co_await world.connection.roundtrip();
 }
 
 TEST(Daemon, FailsWithStatus1WhenTheCompositorRejectsARequest) {
     World world;
-    const auto outcome = world.run(
-        {.temperature = color::Temperature(3400)},
-        reject_a_request(world.connection, world.compositor)
-    );
+    const auto outcome =
+        world.run({.temperature = color::Temperature(3400)}, reject_a_request(world));
     ASSERT_FALSE(outcome.has_value());
     EXPECT_TRUE(outcome.error().is<wayland::ProtocolError>()) << std::format("{}", outcome.error());
     EXPECT_EQ(daemon::exit_status(outcome.error()), 1);
@@ -897,8 +936,8 @@ TEST(Daemon, ASecondSignalCutsTheTransitionBackShort) {
         hurry_soon()
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
-    EXPECT_EQ(world.compositor.gamma_controls(), 0);
-    // Nowhere near the transition's 20 s.
+    // Nowhere near the transition's 20 s. The compositor may not have the
+    // gamma back yet: mired didn't wait for it.
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
 }
 

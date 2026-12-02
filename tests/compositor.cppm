@@ -53,8 +53,13 @@ public:
     // The client's end of the connection, which the caller takes over.
     auto take_client_fd() -> int;
 
-    // Handles the client's requests and sends it events, until stopped.
+    // Handles the client's requests and sends it events, until stopped or
+    // frozen.
     auto run() -> event::Task<>;
+
+    // From now on, handles no requests and sends no events, as a compositor
+    // that's stuck: the connection stays open, and run() ends.
+    auto freeze() -> void;
 
     // Advertises an output, and returns its registry name. A client that
     // binds it gets the name and description (from version 4) and `done`

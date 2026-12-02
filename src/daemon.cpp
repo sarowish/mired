@@ -204,19 +204,19 @@ auto stay_on_the_bus(Services services, Control& control) -> event::Task<> {
     }
 }
 
-// Waits for `shutdown`, records how to shut down in `how`, then ends the
-// bus connection.
-auto then_leave_the_bus(
+// Waits for `shutdown`, records how to shut down in `how`, then stops
+// `stop`.
+auto then_stop(
     event::Task<Shutdown> shutdown,
     Shutdown& how,
-    ex::inplace_stop_source& end_bus
+    ex::inplace_stop_source& stop
 ) -> event::Task<> {
     auto asked = co_await event::into_result(std::move(shutdown));
     if (!asked) {
         co_yield ex::with_error(std::move(asked).error());
     }
     how = *asked;
-    end_bus.request_stop();
+    stop.request_stop();
 }
 
 // Runs `task`, then stops `end`.
@@ -231,15 +231,13 @@ auto log_hurry(event::Task<> hurry) -> event::Task<> {
     if (auto hurried = co_await event::into_result(std::move(hurry)); !hurried) {
         co_yield ex::with_error(std::move(hurried).error());
     }
-    log::info("told again to stop; giving the gamma back at once");
+    log::info("told again to stop; leaving without waiting for the compositor");
 }
 
-// Moves the outputs back to the compositor's gamma over `duration`, unless
-// `hurry` completes first.
+// Moves the outputs back to the compositor's gamma over `duration`.
 auto transition_out(
     transition::Driver& driver,
-    std::chrono::milliseconds duration,
-    event::Task<> hurry
+    std::chrono::milliseconds duration
 ) -> event::Task<> {
     // Identity takes no lost outputs back, so they aren't taken only to be
     // given up.
@@ -249,14 +247,7 @@ auto transition_out(
         co_return;
     }
     log::info({{"transition_ms", duration.count()}}, "moving back to the compositor's gamma");
-    ex::inplace_stop_source end;
-    auto finished = co_await event::into_result(
-        ex::when_all(
-            event::until_ended(then_end(driver.finish(), end), end),
-            event::until_ended(then_end(log_hurry(std::move(hurry)), end), end)
-        )
-    );
-    if (!finished) {
+    if (auto finished = co_await event::into_result(driver.finish()); !finished) {
         co_yield ex::with_error(std::move(finished).error());
     }
 }
@@ -278,17 +269,13 @@ auto starting_look(const Settings& settings) -> backend::Look {
 }
 
 // Starts the transition to the starting look, says mired is ready once its
-// first frame has reached the compositor, and serves the look on the bus
-// until `shutdown` completes, recording how in `how`; then ends the
-// driver's run.
+// first frame has reached the compositor, and serves the look on the bus,
+// until stopped.
 auto serve(
     Settings settings,
     Services services,
-    event::Task<Shutdown> shutdown,
-    Shutdown& how,
     backend::WlrGammaControl& gamma,
-    transition::Driver& driver,
-    ex::inplace_stop_source& end_transitions
+    transition::Driver& driver
 ) -> event::Task<> {
     Control control(driver, starting_look(settings), settings.transition);
     if (settings.temperature) {
@@ -308,17 +295,54 @@ auto serve(
     }
 
     // The bus comes last, so its name being there means mired works.
-    ex::inplace_stop_source end_bus;
+    if (auto served = co_await event::into_result(stay_on_the_bus(services, control)); !served) {
+        co_yield ex::with_error(std::move(served).error());
+    }
+}
+
+// Waits until the compositor is known to have wlr-gamma-control, then
+// serves while the driver sends the transitions' frames, until stopped.
+auto start_and_serve(
+    Settings settings,
+    Services services,
+    backend::WlrGammaControl& gamma,
+    transition::Driver& driver
+) -> event::Task<> {
+    if (auto ready = co_await event::into_result(gamma.ready()); !ready) {
+        co_yield ex::with_error(std::move(ready).error());
+    }
+    // If either fails, when_all stops the other.
     auto served = co_await event::into_result(
-        ex::when_all(
-            event::until_ended(stay_on_the_bus(services, control), end_bus),
-            then_leave_the_bus(std::move(shutdown), how, end_bus)
-        )
+        ex::when_all(driver.run(), serve(settings, services, gamma, driver))
     );
     if (!served) {
         co_yield ex::with_error(std::move(served).error());
     }
-    end_transitions.request_stop();
+}
+
+// Moves the outputs back to the compositor's gamma as `how` says, gives
+// every output's gamma back, and waits until the compositor has restored
+// it.
+auto give_back(
+    Settings settings,
+    Shutdown how,
+    std::optional<backend::WlrGammaControl>& gamma,
+    std::optional<transition::Driver>& driver,
+    wayland::Connection& wayland
+) -> event::Task<> {
+    // An instant one would only do what giving the gamma back does.
+    if (how == Shutdown::transition && settings.transition > std::chrono::milliseconds(0)) {
+        auto moved = co_await event::into_result(transition_out(*driver, settings.transition));
+        if (!moved) {
+            co_yield ex::with_error(std::move(moved).error());
+        }
+    }
+    // Destroying the controls gives each output's gamma back; once the
+    // compositor has answered a roundtrip, it has restored them.
+    driver.reset();
+    gamma.reset();
+    co_await wayland.roundtrip();
+    log::info("shut down; the outputs have the compositor's gamma again");
 }
 
 auto operate(
@@ -329,38 +353,39 @@ auto operate(
     ex::inplace_stop_source& end_connection
 ) -> event::Task<> {
     std::optional<backend::WlrGammaControl> gamma(std::in_place, services.wayland);
-    if (auto ready = co_await event::into_result(gamma->ready()); !ready) {
-        co_yield ex::with_error(std::move(ready).error());
+    // Before anything goes out, so a shutdown that comes first finds
+    // nothing to move back.
+    std::optional<transition::Driver> driver(std::in_place, transition::Screen::of(*gamma));
+    auto how = Shutdown::immediate;
+    // `shutdown` is awaited from the start, so a compositor that doesn't
+    // answer can't keep mired from hearing it. If either fails, when_all
+    // stops the other.
+    ex::inplace_stop_source stop_serving;
+    auto served = co_await event::into_result(
+        ex::when_all(
+            event::until_ended(start_and_serve(settings, services, *gamma, *driver), stop_serving),
+            then_stop(std::move(shutdown), how, stop_serving)
+        )
+    );
+    if (!served) {
+        co_yield ex::with_error(std::move(served).error());
     }
-    {
-        transition::Driver driver(transition::Screen::of(*gamma));
-        ex::inplace_stop_source end_transitions;
-        auto how = Shutdown::immediate;
-        // If either fails, when_all stops the other.
-        auto served = co_await event::into_result(
-            ex::when_all(
-                event::until_ended(driver.run(), end_transitions),
-                serve(settings, services, std::move(shutdown), how, *gamma, driver, end_transitions)
-            )
-        );
-        if (!served) {
-            co_yield ex::with_error(std::move(served).error());
-        }
-        // An instant one would only do what giving the gamma back does.
-        if (how == Shutdown::transition && settings.transition > std::chrono::milliseconds(0)) {
-            auto moved = co_await event::into_result(
-                transition_out(driver, settings.transition, std::move(hurry))
-            );
-            if (!moved) {
-                co_yield ex::with_error(std::move(moved).error());
-            }
-        }
+    // `hurry` ends whatever wait on the compositor is left: once mired
+    // exits, the compositor gives the gamma back as it handles the
+    // disconnect anyway.
+    ex::inplace_stop_source stop_leaving;
+    auto left = co_await event::into_result(
+        ex::when_all(
+            event::until_ended(
+                then_end(give_back(settings, how, gamma, driver, services.wayland), stop_leaving),
+                stop_leaving
+            ),
+            event::until_ended(then_end(log_hurry(std::move(hurry)), stop_leaving), stop_leaving)
+        )
+    );
+    if (!left) {
+        co_yield ex::with_error(std::move(left).error());
     }
-    // Destroying the controls gives each output's gamma back; once the
-    // compositor has answered a roundtrip, it has restored them.
-    gamma.reset();
-    co_await services.wayland.roundtrip();
-    log::info("shut down; the outputs have the compositor's gamma again");
     end_connection.request_stop();
 }
 

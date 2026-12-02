@@ -71,15 +71,19 @@ enum class Shutdown {
 
 // Moves the outputs from the compositor's gamma to the starting look in a
 // transition, and keeps the look on every output, as outputs come and go,
-// until `shutdown` completes. Then it leaves the bus, moves the outputs back
-// to the compositor's gamma as `shutdown` says, gives every output's gamma
-// back and waits until the compositor has restored it. `hurry`, awaited only
-// during a transition back, cuts it short, as a second signal should.
+// until `shutdown` completes, which it heeds from the start. Then it leaves
+// the bus, moves the outputs back to the compositor's gamma as `shutdown`
+// says, gives every output's gamma back and waits until the compositor has
+// restored it. `hurry`, awaited once `shutdown` has completed, ends all that
+// without waiting for the compositor, as a second signal should: once mired
+// exits, the compositor restores the gamma anyway.
 //
 // It's ready once the transition to the starting look has begun, its first
 // frame with the compositor, or, without a starting look, once the
 // compositor is known to have wlr-gamma-control; then it calls
-// `services.ready`, before the bus, which mired doesn't need.
+// `services.ready`, before the bus, which mired doesn't need. A `shutdown`
+// that completes earlier ends the startup: it never calls `services.ready`
+// or joins the bus.
 //
 // Once ready, it also puts its object on the session bus and takes the
 // name, so clients can change the look, in transitions of their own. It
