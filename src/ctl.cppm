@@ -65,12 +65,18 @@ Filter {
 };
 
 struct [[=cli::about("Prints whether the filter is on, and the colour temperature.")]]
-Status {};
+Status {
+    [[=cli::help("Print them as one line of JSON")]]
+    bool json = false;
+};
+
+struct [[=cli::about("Prints the look as a line of JSON, and again each time it changes.")]]
+Watch {};
 
 struct [[=cli::about("Changes or reads the look of a running mired.")]]
 Ctl {
     [[=cli::commands]]
-    std::variant<Temperature, Filter, Status> command;
+    std::variant<Temperature, Filter, Status, Watch> command;
 };
 
 // `command` was given --transition without a change to make, so it would
@@ -103,10 +109,26 @@ Refused {
 auto mired() -> dbus::Target;
 
 // Runs `ctl`'s command on the mired at `target`, over `bus`, whose run() has
-// to be running, and completes with what to print. Changes are sent with
-// auto-start allowed, reads without, whatever `target` says. Fails with
-// NotRunning, CantStart or Refused, or as the bus does.
-auto run(Ctl ctl, dbus::Bus& bus, dbus::Target target) -> event::Task<std::string>;
+// to be running, giving `print` what to print as it goes. Changes are sent
+// with auto-start allowed, reads without, whatever `target` says. `watch`
+// runs until stopped, or until `print` fails; the others complete once
+// they've printed. Fails with NotRunning, CantStart or Refused, with
+// `print`'s error if it fails, or with the bus's.
+//
+// `watch` and `status --json` print the look as one line of JSON:
+//
+//     {"running":true,"filter":true,"temperature":4000,"changed":["temperature"]}
+//     {"running":false,"changed":["running"]}
+//
+// `filter` and `temperature` only while mired runs. `watch`'s lines name what
+// changed since the last, the first everything; `status --json`'s have no
+// `changed`, and say `{"running":false}` instead of failing.
+auto run(
+    Ctl ctl,
+    dbus::Bus& bus,
+    dbus::Target target,
+    std::move_only_function<err::Result<void>(std::string_view)> print
+) -> event::Task<>;
 
 // Fails with TransitionWithoutChange if `ctl` says how long a change should
 // take but gives none, which run() would ignore.

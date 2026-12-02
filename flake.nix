@@ -52,6 +52,9 @@
               nixfmt
 
               gdb
+
+              # dbus-daemon, which tests start as a private bus.
+              dbus
             ];
 
             buildInputs = with pkgs; [

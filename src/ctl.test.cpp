@@ -12,6 +12,7 @@ import mired.dbus;
 import mired.err;
 import mired.event;
 import mired.test.bus;
+import mired.test.private_bus;
 import mired.test.run;
 
 namespace {
@@ -28,6 +29,9 @@ namespace test = mired::test;
 
 struct [[=err::display("refused for the test")]]
 Refusal {};
+
+struct [[=err::display("the reader has gone")]]
+ReaderGone {};
 
 // mired as ctl sees it, noting each change it's asked for.
 class FakeMired final : public control::Interface {
@@ -178,20 +182,24 @@ auto ctl_of(std::initializer_list<std::string_view> args) -> ctl::Ctl {
 
 using Args = std::initializer_list<std::string_view>;
 
-// Runs each command line in turn from the daemon's end, noting outputs.
+// Runs each command line in turn on `bus`, noting what each printed.
 auto run_each(
-    World& world,
     std::vector<Args> commands,
+    dbus::Bus& bus,
     dbus::Target target,
     std::vector<std::string>& outputs
 ) -> event::Task<> {
     for (const auto& args : commands) {
-        auto output =
-            co_await event::into_result(ctl::run(ctl_of(args), world.daemon.bus(), target));
-        if (!output) {
-            co_yield ex::with_error(std::move(output).error());
+        std::string printed;
+        const auto print = [&printed](std::string_view text) -> err::Result<void> {
+            printed += text;
+            return {};
+        };
+        auto done = co_await event::into_result(ctl::run(ctl_of(args), bus, target, print));
+        if (!done) {
+            co_yield ex::with_error(std::move(done).error());
         }
-        outputs.push_back(std::move(*output));
+        outputs.push_back(std::move(printed));
     }
 }
 
@@ -199,7 +207,6 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
     World world;
     std::vector<std::string> outputs;
     const auto outcome = world.run(run_each(
-        world,
         {
             {"temperature"},
             {"temperature", "3000"},
@@ -210,7 +217,9 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             {"filter", "toggle"},
             {"filter", "on"},
             {"status"},
+            {"status", "--json"},
         },
+        world.daemon.bus(),
         at_the_client(),
         outputs
     ));
@@ -227,6 +236,7 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             "on\n",
             "on\n",
             "filter       on\ntemperature  3000 K\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000}\n",
         })
     );
     // -1 is mired's default duration.
@@ -247,8 +257,15 @@ TEST(Ctl, ChangesMayStartMiredButReadsDont) {
     World world;
     std::vector<std::string> outputs;
     const auto outcome = world.run(run_each(
-        world,
-        {{"temperature"}, {"temperature", "3000"}, {"filter"}, {"filter", "toggle"}, {"status"}},
+        {
+            {"temperature"},
+            {"temperature", "3000"},
+            {"filter"},
+            {"filter", "toggle"},
+            {"status"},
+            {"status", "--json"},
+        },
+        world.daemon.bus(),
         at_the_client(),
         outputs
     ));
@@ -265,8 +282,9 @@ TEST(Ctl, ChangesMayStartMiredButReadsDont) {
             {"ApplyTemperature", true},
             {"Get", false},
             {"ToggleIdentity", true},
-            {"Get", false},
-            {"Get", false},
+            // One reading, so its values are from the same moment.
+            {"GetAll", false},
+            {"GetAll", false},
         })
     );
 }
@@ -277,9 +295,12 @@ auto run_failing(
     dbus::Target target,
     std::optional<err::Error>& failure
 ) -> event::Task<> {
-    auto output = co_await event::into_result(ctl::run(ctl_of(args), bus, std::move(target)));
-    if (!output) {
-        failure = std::move(output).error();
+    const auto ignore = [](std::string_view) -> err::Result<void> {
+        return {};
+    };
+    auto done = co_await event::into_result(ctl::run(ctl_of(args), bus, std::move(target), ignore));
+    if (!done) {
+        failure = std::move(done).error();
     }
 }
 
@@ -295,17 +316,45 @@ TEST(Ctl, ARefusalShowsOnlyMiredsMessage) {
     EXPECT_EQ(std::format("{}", *failure), "refused for the test");
 }
 
+TEST(Ctl, FailsWhenItCantPrint) {
+    World world;
+    const auto gone = [](std::string_view) -> err::Result<void> {
+        return err::fail(ReaderGone{});
+    };
+    std::optional<err::Error> failure;
+    const auto status = [&]() -> event::Task<> {
+        auto done = co_await event::into_result(
+            ctl::run(ctl_of({"status"}), world.daemon.bus(), at_the_client(), gone)
+        );
+        if (!done) {
+            failure = std::move(done).error();
+        }
+    };
+    const auto outcome = world.run(status());
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_TRUE(failure->is<ReaderGone>()) << std::format("{}", *failure);
+}
+
+auto without_mired(
+    World& world,
+    std::optional<err::Error>& read,
+    std::optional<err::Error>& change,
+    std::vector<std::string>& json
+) -> event::Task<> {
+    co_await run_failing({"status"}, world.bus, ctl::mired(), read);
+    co_await run_failing({"temperature", "3000"}, world.bus, ctl::mired(), change);
+    co_await run_each({{"status", "--json"}}, world.bus, ctl::mired(), json);
+}
+
 TEST(Ctl, WithoutMiredReadsSayItIsntRunningAndChangesThatItCantStart) {
     World world;
     // Calls from the client, to a bus that has no mired.
     world.daemon.absent(control::bus_name);
     std::optional<err::Error> read;
     std::optional<err::Error> change;
-    const auto both = [&]() -> event::Task<> {
-        co_await run_failing({"status"}, world.bus, ctl::mired(), read);
-        co_await run_failing({"temperature", "3000"}, world.bus, ctl::mired(), change);
-    };
-    const auto outcome = world.run(both());
+    std::vector<std::string> json;
+    const auto outcome = world.run(without_mired(world, read, change, json));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     ASSERT_TRUE(read.has_value());
     EXPECT_TRUE(read->is<ctl::NotRunning>()) << std::format("{}", *read);
@@ -316,6 +365,8 @@ TEST(Ctl, WithoutMiredReadsSayItIsntRunningAndChangesThatItCantStart) {
         "mired isn't running, and D-Bus can't start it: The name io.github.sarowish.Mired1 was "
         "not provided by any .service files"
     );
+    // As JSON, that's the answer, not a failure.
+    EXPECT_EQ(json, (std::vector<std::string>{"{\"running\":false}\n"}));
 }
 
 TEST(Ctl, WhenStartingMiredFailsAChangeSaysWhy) {
@@ -360,6 +411,299 @@ TEST(Check, RejectsATransitionWithoutAChange) {
         const auto checked = ctl::check(ctl_of(args));
         EXPECT_TRUE(checked.has_value()) << std::format("{}", checked.error());
     }
+}
+
+// Watch, on a real bus.
+
+// Waits until `done`, looking every few milliseconds, failing the test if
+// 10 s pass first.
+auto until(std::function<bool()> done) -> event::Task<> {
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!done() && std::chrono::steady_clock::now() < give_up) {
+        co_await event::sleep_until(
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(2)
+        );
+    }
+    if (!done()) {
+        ADD_FAILURE() << "gave up waiting";
+    }
+}
+
+// Runs `task`, then stops `end`.
+auto then_end(event::Task<> task, ex::inplace_stop_source& end) -> event::Task<> {
+    if (auto done = co_await event::into_result(std::move(task)); !done) {
+        co_yield ex::with_error(std::move(done).error());
+    }
+    end.request_stop();
+}
+
+// What mired does while watch watches, each step once watch has printed
+// the line before it.
+auto change_the_look(
+    dbus::Bus& bus,
+    FakeMired& mired,
+    const std::vector<std::string>& lines
+) -> event::Task<> {
+    co_await bus.request_name(control::bus_name);
+    co_await until([&] { return lines.size() >= 2; });
+    // Announced as the loop is about to wait.
+    mired.kelvin = 3000;
+    co_await until([&] { return lines.size() >= 3; });
+    // Two at once: one signal.
+    mired.kelvin = 5000;
+    mired.off = true;
+    co_await until([&] { return lines.size() >= 4; });
+}
+
+auto come_and_go(
+    const test::PrivateBus& private_bus,
+    const std::vector<std::string>& lines
+) -> event::Task<> {
+    co_await until([&] { return lines.size() >= 1; });
+    {
+        auto bus = dbus::Bus::connect(private_bus.address());
+        if (!bus) {
+            co_yield ex::with_error(std::move(bus).error());
+        }
+        FakeMired mired;
+        auto object = dbus::Object<control::Interface>::add(*bus, control::object_path, mired);
+        if (!object) {
+            co_yield ex::with_error(std::move(object).error());
+        }
+        ex::inplace_stop_source end;
+        auto ran = co_await event::into_result(
+            ex::when_all(
+                event::until_ended(bus->run(), end),
+                then_end(change_the_look(*bus, mired, lines), end)
+            )
+        );
+        if (!ran) {
+            co_yield ex::with_error(std::move(ran).error());
+        }
+    }
+    // Its connection closed: mired is gone.
+    co_await until([&] { return lines.size() >= 5; });
+}
+
+TEST(Watch, FollowsTheLookAsItChangesAndAsMiredComesAndGoes) {
+    auto private_bus = test::PrivateBus::start();
+    if (!private_bus) {
+        GTEST_SKIP() << private_bus.error();
+    }
+    auto loop = make_loop();
+    auto bus = dbus::Bus::connect(private_bus->address());
+    ASSERT_TRUE(bus.has_value()) << std::format("{}", bus.error());
+    std::vector<std::string> lines;
+    const auto print = [&lines](std::string_view line) -> err::Result<void> {
+        lines.emplace_back(line);
+        return {};
+    };
+    const auto outcome = test::run_with(
+        loop,
+        come_and_go(*private_bus, lines),
+        bus->run(),
+        ctl::run(ctl_of({"watch"}), *bus, ctl::mired(), print)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(
+        lines,
+        (std::vector<std::string>{
+            "{\"running\":false,\"changed\":[\"running\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":4000,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"changed\":[\"temperature\"]}"
+            "\n",
+            "{\"running\":true,\"filter\":false,\"temperature\":5000,"
+            "\"changed\":[\"filter\",\"temperature\"]}\n",
+            "{\"running\":false,\"changed\":[\"running\"]}\n",
+        })
+    );
+}
+
+// mired leaves and comes back twice before watch hears of it: the first
+// owner leaves, a passing one takes the name and leaves, and the last takes
+// it. The calls block, so watch only reads again once the last has the name,
+// with all four changes waiting behind the reading.
+auto pass_through(
+    dbus::Bus& first,
+    dbus::Bus& passing,
+    dbus::Bus& last,
+    FakeMired& last_mired,
+    const std::vector<std::string>& lines
+) -> event::Task<> {
+    co_await until([&] { return lines.size() >= 1; });
+    co_await first.request_name(control::bus_name);
+    co_await until([&] { return lines.size() >= 2; });
+    EXPECT_GE(sd_bus_release_name(first.get(), control::bus_name), 0);
+    EXPECT_GE(sd_bus_request_name(passing.get(), control::bus_name, 0), 0);
+    EXPECT_GE(sd_bus_release_name(passing.get(), control::bus_name), 0);
+    EXPECT_GE(sd_bus_request_name(last.get(), control::bus_name, 0), 0);
+    co_await until([&] { return lines.size() >= 4; });
+    // A change after the four, so the test ends once watch has heard them.
+    last_mired.kelvin = 5000;
+    co_await until([&] { return lines.back().contains("5000"); });
+}
+
+TEST(Watch, PassesOverOwnersThatLeftBeforeItsReading) {
+    auto private_bus = test::PrivateBus::start();
+    if (!private_bus) {
+        GTEST_SKIP() << private_bus.error();
+    }
+    auto loop = make_loop();
+    auto bus = dbus::Bus::connect(private_bus->address());
+    auto first = dbus::Bus::connect(private_bus->address());
+    auto passing = dbus::Bus::connect(private_bus->address());
+    auto last = dbus::Bus::connect(private_bus->address());
+    ASSERT_TRUE(bus && first && passing && last);
+    FakeMired first_mired;
+    FakeMired last_mired;
+    last_mired.kelvin = 3000;
+    auto first_object =
+        dbus::Object<control::Interface>::add(*first, control::object_path, first_mired);
+    auto last_object =
+        dbus::Object<control::Interface>::add(*last, control::object_path, last_mired);
+    ASSERT_TRUE(first_object && last_object);
+    std::vector<std::string> lines;
+    const auto print = [&lines](std::string_view line) -> err::Result<void> {
+        lines.emplace_back(line);
+        return {};
+    };
+    const auto outcome = test::run_with(
+        loop,
+        pass_through(*first, *passing, *last, last_mired, lines),
+        bus->run(),
+        first->run(),
+        last->run(),
+        ctl::run(ctl_of({"watch"}), *bus, ctl::mired(), print)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    // The first owner's leaving, then the last owner's reading; the passing
+    // owner's changes, and the last's coming, were before that reading.
+    EXPECT_EQ(
+        lines,
+        (std::vector<std::string>{
+            "{\"running\":false,\"changed\":[\"running\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":4000,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\"]}\n",
+            "{\"running\":false,\"changed\":[\"running\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":5000,\"changed\":[\"temperature\"]}"
+            "\n",
+        })
+    );
+}
+
+// Takes method calls without answering them, noting that one came.
+auto swallow(sd_bus_message* message, void* userdata, sd_bus_error*) -> int {
+    if (sd_bus_message_is_method_call(message, nullptr, nullptr) <= 0) {
+        return 0;
+    }
+    *static_cast<bool*>(userdata) = true;
+    return 1;
+}
+
+// The mired on `leaving` leaves once it has been called, without answering.
+auto leave_unanswered(
+    std::optional<dbus::Bus>& leaving,
+    const bool& called,
+    const std::vector<std::string>& lines
+) -> event::Task<> {
+    // Nothing else runs its connection.
+    co_await until([&] {
+        while (sd_bus_process(leaving->get(), nullptr) > 0) {
+        }
+        return called;
+    });
+    leaving.reset();
+    co_await until([&] { return !lines.empty(); });
+}
+
+TEST(Watch, AsksAgainWhenMiredLeavesBeforeAnswering) {
+    auto private_bus = test::PrivateBus::start();
+    if (!private_bus) {
+        GTEST_SKIP() << private_bus.error();
+    }
+    auto loop = make_loop();
+    auto bus = dbus::Bus::connect(private_bus->address());
+    auto connected = dbus::Bus::connect(private_bus->address());
+    ASSERT_TRUE(bus && connected);
+    std::optional<dbus::Bus> leaving = std::move(*connected);
+    bool called = false;
+    ASSERT_GE(sd_bus_add_filter(leaving->get(), nullptr, &swallow, &called), 0);
+    ASSERT_GE(sd_bus_request_name(leaving->get(), control::bus_name, 0), 0);
+    std::vector<std::string> lines;
+    const auto print = [&lines](std::string_view line) -> err::Result<void> {
+        lines.emplace_back(line);
+        return {};
+    };
+    const auto outcome = test::run_with(
+        loop,
+        leave_unanswered(leaving, called, lines),
+        bus->run(),
+        ctl::run(ctl_of({"watch"}), *bus, ctl::mired(), print)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    // Asked again, the bus says nothing owns the name.
+    EXPECT_EQ(lines, (std::vector<std::string>{"{\"running\":false,\"changed\":[\"running\"]}\n"}));
+}
+
+// Runs watch until it fails, keeping why in `failure`.
+auto watch_until_failure(
+    dbus::Bus& bus,
+    std::function_ref<err::Result<void>(std::string_view)> print,
+    std::optional<err::Error>& failure
+) -> event::Task<> {
+    auto done = co_await event::into_result(ctl::run(ctl_of({"watch"}), bus, ctl::mired(), print));
+    if (!done) {
+        failure = std::move(done).error();
+    }
+}
+
+// mired comes once watch has printed its first line.
+auto come_after_first(
+    dbus::Bus& bus,
+    const std::vector<std::string>& lines,
+    const std::optional<err::Error>& failure
+) -> event::Task<> {
+    co_await until([&] { return lines.size() >= 1; });
+    co_await bus.request_name(control::bus_name);
+    co_await until([&] { return failure.has_value(); });
+}
+
+TEST(Watch, EndsWhenItCantPrint) {
+    auto private_bus = test::PrivateBus::start();
+    if (!private_bus) {
+        GTEST_SKIP() << private_bus.error();
+    }
+    auto loop = make_loop();
+    auto bus = dbus::Bus::connect(private_bus->address());
+    auto mired_bus = dbus::Bus::connect(private_bus->address());
+    ASSERT_TRUE(bus && mired_bus);
+    FakeMired mired;
+    auto object = dbus::Object<control::Interface>::add(*mired_bus, control::object_path, mired);
+    ASSERT_TRUE(object.has_value());
+    std::vector<std::string> lines;
+    // Fails from the second line on, as once a status bar has closed the pipe.
+    const auto print = [&lines](std::string_view line) -> err::Result<void> {
+        if (!lines.empty()) {
+            return err::fail(ReaderGone{});
+        }
+        lines.emplace_back(line);
+        return {};
+    };
+    std::optional<err::Error> failure;
+    const auto outcome = test::run_with(
+        loop,
+        come_after_first(*mired_bus, lines, failure),
+        bus->run(),
+        mired_bus->run(),
+        watch_until_failure(*bus, print, failure)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    ASSERT_TRUE(failure.has_value());
+    EXPECT_TRUE(failure->is<ReaderGone>()) << std::format("{}", *failure);
+    EXPECT_EQ(lines, (std::vector<std::string>{"{\"running\":false,\"changed\":[\"running\"]}\n"}));
 }
 
 TEST(TemperatureChange, IsATemperatureOrASignedMove) {

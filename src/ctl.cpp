@@ -13,6 +13,9 @@ namespace mired::ctl {
 namespace {
 
 using Interface = control::Interface;
+// run()'s `print`, as it hands it to the tasks it awaits, which end before
+// it does.
+using Print = std::function_ref<err::Result<void>(std::string_view)>;
 
 // The duration to send for `transition`: -1 for mired's default. The
 // command line keeps durations within what D-Bus can say.
@@ -23,6 +26,100 @@ auto duration_ms(const std::optional<std::chrono::milliseconds>& transition) -> 
 // Whether the filter is on, as `filter` prints it, from Identity.
 auto filter_text(bool identity) -> std::string_view {
     return identity ? "off" : "on";
+}
+
+// Whether `error` is the bus saying nothing owns the name called, as
+// dbus-broker and dbus-daemon answer calls without auto-start.
+auto is_unowned(const err::Error& error) -> bool {
+    const auto* failed = error.as<dbus::CallFailed>();
+    return failed != nullptr && failed->error == "org.freedesktop.DBus.Error.NameHasNoOwner";
+}
+
+// The look as `watch` and `status --json` print it. Only `running` is known
+// while mired isn't running.
+struct Look {
+    bool running = false;
+    std::optional<bool> filter = {};
+    std::optional<std::uint32_t> temperature = {};
+
+    auto operator==(const Look&) const -> bool = default;
+
+    // Takes in what `values` say; others stay as they were.
+    auto update(const dbus::Properties& values) -> void {
+        if (const auto identity = dbus::value_of<^^Interface::identity>(values)) {
+            filter = !*identity;
+        }
+        if (const auto kelvin = dbus::value_of<^^Interface::temperature>(values)) {
+            temperature = *kelvin;
+        }
+    }
+};
+
+// What differs from `before` to `after`, as `changed` lists it: `running`,
+// and each value `after` has that `before` didn't, or had otherwise.
+// Everything, without a `before`.
+auto changes(
+    const std::optional<Look>& before,
+    const Look& after
+) -> std::vector<std::string_view> {
+    std::vector<std::string_view> changed;
+    if (!before || before->running != after.running) {
+        changed.push_back("running");
+    }
+    if (after.filter && (!before || before->filter != after.filter)) {
+        changed.push_back("filter");
+    }
+    if (after.temperature && (!before || before->temperature != after.temperature)) {
+        changed.push_back("temperature");
+    }
+    return changed;
+}
+
+// `look` as one line of JSON, with `changed` unless it's null.
+auto json(const Look& look, const std::vector<std::string_view>* changed) -> std::string {
+    auto line = std::format("{{\"running\":{}", look.running);
+    if (look.filter) {
+        line += std::format(",\"filter\":{}", *look.filter);
+    }
+    if (look.temperature) {
+        line += std::format(",\"temperature\":{}", *look.temperature);
+    }
+    if (changed != nullptr) {
+        line += ",\"changed\":[";
+        for (std::size_t i = 0; i < changed->size(); ++i) {
+            line += std::format("{}\"{}\"", i == 0 ? "" : ",", (*changed)[i]);
+        }
+        line += "]";
+    }
+    return line + "}\n";
+}
+
+// Whether `error` says a call got no answer: its callee left first, or took
+// too long.
+auto is_unanswered(const err::Error& error) -> bool {
+    const auto* failed = error.as<dbus::CallFailed>();
+    return failed != nullptr && failed->error == "org.freedesktop.DBus.Error.NoReply";
+}
+
+// Everything mired's object says, or nullopt if mired isn't running.
+auto read_all(
+    dbus::Bus& bus,
+    const dbus::Target& read
+) -> event::Task<std::optional<dbus::Snapshot>> {
+    auto snapshot = co_await event::into_result(dbus::get_all<Interface>(bus, read));
+    // Once more, in case mired left before answering: the bus then sends
+    // the call on to whoever owns the name, if anyone does. A hung mired
+    // doesn't answer either time.
+    if (!snapshot && is_unanswered(snapshot.error())) {
+        snapshot = co_await event::into_result(dbus::get_all<Interface>(bus, read));
+    }
+    if (!snapshot) {
+        if (is_unowned(snapshot.error())) {
+            co_return std::nullopt;
+        }
+        co_yield ex::with_error(std::move(snapshot).error());
+    }
+    co_return std::move(*snapshot);
 }
 
 auto perform(
@@ -97,19 +194,147 @@ auto perform(
 }
 
 auto perform(
-    const Status&,
+    const Status& command,
     dbus::Bus& bus,
     const dbus::Target& target
 ) -> event::Task<std::string> {
-    auto identity = co_await event::into_result(dbus::get<^^Interface::identity>(bus, target));
+    // Both values from one reply, so from the same moment.
+    auto snapshot = co_await event::into_result(read_all(bus, target));
+    if (!snapshot) {
+        co_yield ex::with_error(std::move(snapshot).error());
+    }
+    if (command.json) {
+        Look look;
+        if (*snapshot) {
+            look.running = true;
+            look.update((*snapshot)->values);
+        }
+        co_return json(look, nullptr);
+    }
+    if (!*snapshot) {
+        co_yield ex::with_error(err::Error(NotRunning{}));
+    }
+    const auto& values = (*snapshot)->values;
+    auto identity = dbus::require<^^Interface::identity>(values);
     if (!identity) {
         co_yield ex::with_error(std::move(identity).error());
     }
-    auto kelvin = co_await event::into_result(dbus::get<^^Interface::temperature>(bus, target));
+    auto kelvin = dbus::require<^^Interface::temperature>(values);
     if (!kelvin) {
         co_yield ex::with_error(std::move(kelvin).error());
     }
     co_return std::format("filter       {}\ntemperature  {} K\n", filter_text(*identity), *kelvin);
+}
+
+// Follows mired's look as it changes, and as mired comes and goes: signals
+// from mired say what changed, and when its name changes owner, everything
+// is read again. Each reading prints a line if the look changed.
+auto perform(
+    const Watch&,
+    dbus::Bus& bus,
+    const dbus::Target& target,
+    Print print
+) -> event::Task<> {
+    // Subscribed before the first reading, so no change falls between.
+    auto signals = co_await event::into_result(
+        dbus::Subscription::add(
+            bus,
+            {
+                {
+                    .sender = "org.freedesktop.DBus",
+                    .path = "/org/freedesktop/DBus",
+                    .interface = "org.freedesktop.DBus",
+                    .member = "NameOwnerChanged",
+                    .arg0 = target.destination,
+                },
+                {
+                    .sender = target.destination,
+                    .path = target.path,
+                    .interface = "org.freedesktop.DBus.Properties",
+                    .member = "PropertiesChanged",
+                    // The interface's name, which is mired's bus name.
+                    .arg0 = control::bus_name,
+                },
+            }
+        )
+    );
+    if (!signals) {
+        co_yield ex::with_error(std::move(signals).error());
+    }
+
+    std::optional<Look> shown;
+    Look look;
+    // The unique name of the connection the last reading came from, none if
+    // mired wasn't running, and the reading's serial number: older signals
+    // say less.
+    std::optional<std::string> owner;
+    std::uint64_t read_at = 0;
+    // Prints a line if the look changed since the last.
+    const auto show = [&] -> err::Result<void> {
+        const auto changed = changes(shown, look);
+        if (changed.empty()) {
+            return {};
+        }
+        shown = look;
+        return print(json(look, &changed));
+    };
+    const auto take = [&](std::optional<dbus::Snapshot> snapshot) {
+        look = Look{};
+        owner.reset();
+        if (snapshot) {
+            look.running = true;
+            look.update(snapshot->values);
+            owner = std::move(snapshot->sender);
+            read_at = snapshot->serial;
+        }
+    };
+
+    auto first = co_await event::into_result(read_all(bus, target));
+    if (!first) {
+        co_yield ex::with_error(std::move(first).error());
+    }
+    take(std::move(*first));
+    // Shows the first reading, then what each signal changed, if anything.
+    while (true) {
+        if (auto printed = show(); !printed) {
+            co_yield ex::with_error(std::move(printed).error());
+        }
+        auto signal = co_await event::into_result(signals->next());
+        if (!signal) {
+            co_yield ex::with_error(std::move(signal).error());
+        }
+        if (dbus::member_of(*signal) == "NameOwnerChanged") {
+            auto change = dbus::read_owner_change(*signal);
+            if (!change) {
+                co_yield ex::with_error(std::move(change).error());
+            }
+            // Owner changes arrive in the order they happened. If this one
+            // starts from an owner other than the one the last reading came
+            // from, it happened before that reading, so it's out of date.
+            if (change->old_owner != owner.value_or("")) {
+                continue;
+            }
+            if (change->new_owner.empty()) {
+                take(std::nullopt);
+            } else {
+                auto reading = co_await event::into_result(read_all(bus, target));
+                if (!reading) {
+                    co_yield ex::with_error(std::move(reading).error());
+                }
+                take(std::move(*reading));
+            }
+        } else {
+            auto changed = dbus::read_changes<Interface>(*signal);
+            if (!changed) {
+                co_yield ex::with_error(std::move(changed).error());
+            }
+            // From an owner that's gone, or older than the last reading.
+            if (!owner || changed->sender != *owner || changed->serial <= read_at) {
+                continue;
+            }
+            look.update(changed->values);
+        }
+    }
 }
 
 // Whether `command` changes the look, which may start mired, rather than
@@ -126,6 +351,10 @@ auto is_change(const Status&) -> bool {
     return false;
 }
 
+auto is_change(const Watch&) -> bool {
+    return false;
+}
+
 // `error` as the user should see it, from a call to mired's name that
 // allowed auto-start or not (`start`): what the bus says when nothing owns
 // the name, and mired's own refusals as just their message.
@@ -134,9 +363,8 @@ auto explain(err::Error error, bool start) -> err::Error {
     if (failed == nullptr) {
         return error;
     }
-    // Without auto-start, from dbus-broker and dbus-daemon. With it, from
-    // dbus-broker when starting mired failed.
-    if (failed->error == "org.freedesktop.DBus.Error.NameHasNoOwner") {
+    // With auto-start, dbus-broker says so when starting mired failed.
+    if (is_unowned(error)) {
         if (!start) {
             return err::Error(NotRunning{});
         }
@@ -152,18 +380,43 @@ auto explain(err::Error error, bool start) -> err::Error {
     return error;
 }
 
-// Runs `task`, keeping what it completes with in `output`, then stops
-// `end`.
-auto then_end(
-    event::Task<std::string> task,
-    std::string& output,
-    ex::inplace_stop_source& end
+// Runs `command`, then prints what it completed with.
+auto print_after(event::Task<std::string> command, Print print) -> event::Task<> {
+    auto output = co_await event::into_result(std::move(command));
+    if (!output) {
+        co_yield ex::with_error(std::move(output).error());
+    }
+    if (auto printed = print(*output); !printed) {
+        co_yield ex::with_error(std::move(printed).error());
+    }
+}
+
+// A command that completes prints its output once it has.
+template <typename Command>
+auto perform_and_print(
+    const Command& command,
+    dbus::Bus& bus,
+    const dbus::Target& target,
+    Print print
 ) -> event::Task<> {
-    auto done = co_await event::into_result(std::move(task));
-    if (!done) {
+    return print_after(perform(command, bus, target), print);
+}
+
+// Runs `watch`, which prints as it goes.
+auto perform_and_print(
+    const Watch& watch,
+    dbus::Bus& bus,
+    const dbus::Target& target,
+    Print print
+) -> event::Task<> {
+    return perform(watch, bus, target, print);
+}
+
+// Runs `task`, then stops `end`.
+auto then_end(event::Task<> task, ex::inplace_stop_source& end) -> event::Task<> {
+    if (auto done = co_await event::into_result(std::move(task)); !done) {
         co_yield ex::with_error(std::move(done).error());
     }
-    output = std::move(*done);
     end.request_stop();
 }
 
@@ -230,20 +483,24 @@ auto mired() -> dbus::Target {
     return {.destination = control::bus_name, .path = control::object_path};
 }
 
-auto run(Ctl ctl, dbus::Bus& bus, dbus::Target target) -> event::Task<std::string> {
-    auto output = co_await event::into_result(
+auto run(
+    Ctl ctl,
+    dbus::Bus& bus,
+    dbus::Target target,
+    std::move_only_function<err::Result<void>(std::string_view)> print
+) -> event::Task<> {
+    auto done = co_await event::into_result(
         std::visit(
             [&](const auto& command) {
                 target.start = is_change(command);
-                return perform(command, bus, target);
+                return perform_and_print(command, bus, target, print);
             },
             ctl.command
         )
     );
-    if (!output) {
-        co_yield ex::with_error(explain(std::move(output).error(), target.start));
+    if (!done) {
+        co_yield ex::with_error(explain(std::move(done).error(), target.start));
     }
-    co_return std::move(*output);
 }
 
 auto execute(Ctl ctl) -> int {
@@ -271,20 +528,17 @@ auto execute(Ctl ctl) -> int {
     if (!bus) {
         return fail(bus.error());
     }
-    std::string output;
     ex::inplace_stop_source end;
-    // If the command fails, when_all stops the bus.
+    // If the command fails, when_all stops the bus. io::print doesn't
+    // buffer, so watch's lines reach status bars at once.
     const auto outcome = loop->run(
         ex::when_all(
             event::until_ended(bus->run(), end),
-            then_end(run(std::move(ctl), *bus, mired()), output, end)
+            then_end(run(std::move(ctl), *bus, mired(), io::print), end)
         )
     );
     if (!outcome) {
         return fail(outcome.error());
-    }
-    if (auto printed = io::print(output); !printed) {
-        return fail(printed.error());
     }
     return 0;
 }

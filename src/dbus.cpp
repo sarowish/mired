@@ -1,6 +1,7 @@
 module;
 
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 
 #include "dbus/sd-bus.h"
@@ -297,6 +298,33 @@ auto Bus::connect_to_fd(int fd) -> err::Result<Bus> {
     return bus;
 }
 
+auto Bus::connect(const std::string& address) -> err::Result<Bus> {
+    const auto failed = [&](int result) {
+        return err::fail(ConnectFailed{.bus = address, .code = code(result)});
+    };
+    sd_bus* raw = nullptr;
+    if (const int result = sd_bus_new(&raw); result < 0) {
+        return failed(result);
+    }
+    Bus bus(raw);
+    if (const int result = sd_bus_set_address(raw, address.c_str()); result < 0) {
+        return failed(result);
+    }
+    if (const int result = sd_bus_set_bus_client(raw, 1); result < 0) {
+        return failed(result);
+    }
+    // Lets every peer call methods and set properties, as sd-bus does on the
+    // session bus, whose peers are all the same user.
+    if (const int result = sd_bus_set_trusted(raw, 1); result < 0) {
+        return failed(result);
+    }
+    // Starts connecting without waiting: run() finishes it.
+    if (const int result = sd_bus_start(raw); result < 0) {
+        return failed(result);
+    }
+    return bus;
+}
+
 auto Bus::connect_to_peer(const std::string& address) -> err::Result<Bus> {
     const auto failed = [&](int result) {
         return err::fail(ConnectFailed{.bus = address, .code = code(result)});
@@ -493,6 +521,250 @@ auto enter_variant(
         return std::unexpected(failure("sd_bus_message_enter_container", result));
     }
     return {};
+}
+
+namespace {
+
+// Reads one basic value of type `type` into a Value.
+auto read_value(sd_bus_message* message, char type) -> err::Result<Value> {
+    const auto read = [&]<typename V>(V value) -> err::Result<Value> {
+        if (const int result = dbus::read(message, value); result < 0) {
+            return std::unexpected(failure("sd_bus_message_read", result));
+        }
+        return Value(std::move(value));
+    };
+    switch (type) {
+    case 'b':
+        return read(false);
+    case 'i':
+        return read(std::int32_t{0});
+    case 'u':
+        return read(std::uint32_t{0});
+    case 's':
+        return read(std::string());
+    default:
+        // Never asked for: properties have only these types.
+        return std::unexpected(failure("sd_bus_message_read", -EINVAL));
+    }
+}
+
+} // namespace
+
+auto read_dictionary(
+    sd_bus_message* message,
+    std::string_view interface,
+    std::span<const PropertyText> known
+) -> err::Result<Properties> {
+    const auto failed = [](const char* call, int result) -> err::Result<Properties> {
+        return std::unexpected(failure(call, result));
+    };
+    Properties values;
+    if (const int result = sd_bus_message_enter_container(message, 'a', "{sv}"); result < 0) {
+        return failed("sd_bus_message_enter_container", result);
+    }
+    while (true) {
+        const int entered = sd_bus_message_enter_container(message, 'e', "sv");
+        if (entered < 0) {
+            return failed("sd_bus_message_enter_container", entered);
+        }
+        if (entered == 0) {
+            break;
+        }
+        const char* name = nullptr;
+        if (const int result = sd_bus_message_read(message, "s", &name); result < 0) {
+            return failed("sd_bus_message_read", result);
+        }
+        const auto property = std::ranges::find_if(known, [&](const PropertyText& text) {
+            return text.member.view() == name;
+        });
+        if (property == known.end()) {
+            if (const int result = sd_bus_message_skip(message, "v"); result < 0) {
+                return failed("sd_bus_message_skip", result);
+            }
+        } else {
+            const auto member = std::format("{}.{}", interface, name);
+            if (auto entered_value = enter_variant(message, member, property->signature.view());
+                !entered_value)
+            {
+                return std::unexpected(std::move(entered_value).error());
+            }
+            auto value = read_value(message, property->signature.view()[0]);
+            if (!value) {
+                return std::unexpected(std::move(value).error());
+            }
+            values.insert_or_assign(name, std::move(*value));
+            if (const int result = sd_bus_message_exit_container(message); result < 0) {
+                return failed("sd_bus_message_exit_container", result);
+            }
+        }
+        if (const int result = sd_bus_message_exit_container(message); result < 0) {
+            return failed("sd_bus_message_exit_container", result);
+        }
+    }
+    if (const int result = sd_bus_message_exit_container(message); result < 0) {
+        return failed("sd_bus_message_exit_container", result);
+    }
+    return values;
+}
+
+auto snapshot_of(sd_bus_message* message, Properties values) -> Snapshot {
+    std::uint64_t serial = 0;
+    sd_bus_message_get_cookie(message, &serial);
+    const char* sender = sd_bus_message_get_sender(message);
+    return {
+        .values = std::move(values),
+        .sender = sender != nullptr ? sender : "",
+        .serial = serial,
+    };
+}
+
+struct Subscription::State {
+    std::deque<Message> waiting;
+    // Readable when a signal arrived, or the bus answered for a rule.
+    int wake = -1;
+    std::vector<Slot> slots;
+    std::size_t unconfirmed = 0;
+    std::optional<err::Error> refused;
+
+    ~State() {
+        // Before the fd the callbacks write to.
+        slots.clear();
+        if (wake >= 0) {
+            close(wake);
+        }
+    }
+};
+
+namespace {
+
+auto wake_up(Subscription::State& state) -> void {
+    const std::uint64_t one = 1;
+    // Fails only if the counter is about to overflow, when it's readable
+    // anyway.
+    [[maybe_unused]] const auto written = write(state.wake, &one, sizeof one);
+}
+
+auto on_signal(sd_bus_message* message, void* userdata, sd_bus_error*) -> int {
+    auto& state = *static_cast<Subscription::State*>(userdata);
+    state.waiting.emplace_back(sd_bus_message_ref(message));
+    wake_up(state);
+    // Others may handle it too.
+    return 0;
+}
+
+auto on_confirmed(sd_bus_message* reply, void* userdata, sd_bus_error*) -> int {
+    auto& state = *static_cast<Subscription::State*>(userdata);
+    if (const sd_bus_error* error = sd_bus_message_get_error(reply); error != nullptr) {
+        state.refused = err::Error(
+            CallFailed{
+                .method = "org.freedesktop.DBus.AddMatch",
+                .error = error->name != nullptr ? error->name : "",
+                .message = error->message != nullptr ? error->message : "",
+            }
+        );
+    }
+    --state.unconfirmed;
+    wake_up(state);
+    return 0;
+}
+
+// Waits until `state`'s callbacks have run since it last waited.
+auto woken(Subscription::State& state) -> event::Task<> {
+    auto ready = co_await event::into_result(event::wait(state.wake, event::readable));
+    if (!ready) {
+        co_yield ex::with_error(std::move(ready).error());
+    }
+    std::uint64_t count = 0;
+    // Nonblocking, and readable: it can't fail.
+    [[maybe_unused]] const auto got = ::read(state.wake, &count, sizeof count);
+}
+
+auto rule_text(const Rule& rule) -> std::string {
+    auto text = std::format(
+        "type='signal',sender='{}',path='{}',interface='{}',member='{}'",
+        rule.sender,
+        rule.path,
+        rule.interface,
+        rule.member
+    );
+    if (!rule.arg0.empty()) {
+        text += std::format(",arg0='{}'", rule.arg0);
+    }
+    return text;
+}
+
+} // namespace
+
+Subscription::Subscription(std::unique_ptr<State> state) : state_(std::move(state)) {}
+
+Subscription::Subscription(Subscription&&) noexcept = default;
+
+auto Subscription::operator=(Subscription&&) noexcept -> Subscription& = default;
+
+Subscription::~Subscription() = default;
+
+auto Subscription::add(Bus& bus, std::vector<Rule> rules) -> event::Task<Subscription> {
+    auto state = std::make_unique<State>();
+    state->wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (state->wake < 0) {
+        co_yield ex::with_error(
+            err::Error(err::SystemCallFailed{.call = "eventfd", .code = err::Errno::last()})
+        );
+    }
+    for (const auto& rule : rules) {
+        sd_bus_slot* slot = nullptr;
+        const auto text = rule_text(rule);
+        const int result = sd_bus_add_match_async(
+            bus.get(),
+            &slot,
+            text.c_str(),
+            &on_signal,
+            &on_confirmed,
+            state.get()
+        );
+        if (result < 0) {
+            co_yield ex::with_error(failure("sd_bus_add_match_async", result));
+        }
+        state->slots.emplace_back(slot);
+        ++state->unconfirmed;
+    }
+    while (state->unconfirmed > 0) {
+        if (auto waited = co_await event::into_result(woken(*state)); !waited) {
+            co_yield ex::with_error(std::move(waited).error());
+        }
+    }
+    if (state->refused) {
+        co_yield ex::with_error(std::move(*state->refused));
+    }
+    co_return Subscription(std::move(state));
+}
+
+auto Subscription::next() -> event::Task<Message> {
+    while (state_->waiting.empty()) {
+        if (auto waited = co_await event::into_result(woken(*state_)); !waited) {
+            co_yield ex::with_error(std::move(waited).error());
+        }
+    }
+    auto signal = std::move(state_->waiting.front());
+    state_->waiting.pop_front();
+    co_return signal;
+}
+
+auto read_owner_change(const Message& signal) -> err::Result<OwnerChange> {
+    const char* name = nullptr;
+    const char* old_owner = nullptr;
+    const char* new_owner = nullptr;
+    if (const int result = sd_bus_message_read(signal.get(), "sss", &name, &old_owner, &new_owner);
+        result < 0)
+    {
+        return std::unexpected(failure("sd_bus_message_read", result));
+    }
+    return OwnerChange{.name = name, .old_owner = old_owner, .new_owner = new_owner};
+}
+
+auto member_of(const Message& message) -> std::string_view {
+    const char* member = sd_bus_message_get_member(message.get());
+    return member != nullptr ? member : "";
 }
 
 } // namespace mired::dbus

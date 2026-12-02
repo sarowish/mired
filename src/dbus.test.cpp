@@ -817,6 +817,10 @@ auto call_as_another(test::BusDaemon& daemon, std::vector<err::Error>& failures)
     if (!got) {
         failures.push_back(std::move(got).error());
     }
+    auto all = co_await event::into_result(dbus::get_all<OtherLamp>(daemon.bus(), lamp_target()));
+    if (!all) {
+        failures.push_back(std::move(all).error());
+    }
 }
 
 TEST(Client, AReplyOfAnotherTypeFailsInsteadOfBeingMisread) {
@@ -824,7 +828,7 @@ TEST(Client, AReplyOfAnotherTypeFailsInsteadOfBeingMisread) {
     std::vector<err::Error> failures;
     const auto outcome = world.run(call_as_another(world.daemon, failures));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
-    ASSERT_EQ(failures.size(), 2u);
+    ASSERT_EQ(failures.size(), 3u);
     EXPECT_EQ(
         std::format("{}", failures[0]),
         R"(io.example.Lamp.AdjustTemperature answered with "u", not "s")"
@@ -833,6 +837,49 @@ TEST(Client, AReplyOfAnotherTypeFailsInsteadOfBeingMisread) {
         std::format("{}", failures[1]),
         R"x(io.example.Lamp.Temperature answered with "v(u)", not "v(s)")x"
     );
+    // In GetAll's reply, as when get gets it.
+    EXPECT_EQ(
+        std::format("{}", failures[2]),
+        R"x(io.example.Lamp.Temperature answered with "v(u)", not "v(s)")x"
+    );
+}
+
+// io.example.Lamp as a client built from a newer declaration would see it:
+// with a property this lamp doesn't have yet.
+class [[=dbus::interface("io.example.Lamp")]]
+NewerLamp {
+public:
+    virtual ~NewerLamp() = default;
+
+    [[=dbus::property]]
+    virtual auto temperature() const -> std::uint32_t = 0;
+
+    [[=dbus::property]]
+    virtual auto brightness() const -> std::uint32_t = 0;
+};
+
+auto get_all_as_newer(
+    test::BusDaemon& daemon,
+    std::optional<dbus::Snapshot>& all
+) -> event::Task<> {
+    all = co_await dbus::get_all<NewerLamp>(daemon.bus(), lamp_target());
+}
+
+TEST(Client, GetAllReadsWhatTheObjectHasAndRequireSaysWhatItLacks) {
+    LampWorld world;
+    world.lamp.kelvin = 4500;
+    std::optional<dbus::Snapshot> all;
+    const auto outcome = world.run(get_all_as_newer(world.daemon, all));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    ASSERT_TRUE(all.has_value());
+    const auto temperature = dbus::require<^^NewerLamp::temperature>(all->values);
+    ASSERT_TRUE(temperature.has_value()) << std::format("{}", temperature.error());
+    EXPECT_EQ(*temperature, 4500u);
+    const auto brightness = dbus::require<^^NewerLamp::brightness>(all->values);
+    ASSERT_FALSE(brightness.has_value());
+    EXPECT_TRUE(brightness.error().is<dbus::MissingProperty>())
+        << std::format("{}", brightness.error());
+    EXPECT_EQ(std::format("{}", brightness.error()), "io.example.Lamp has no property Brightness");
 }
 
 // Answers whether the call it's answering may start a service.

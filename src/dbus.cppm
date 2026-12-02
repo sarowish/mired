@@ -93,6 +93,15 @@ UnexpectedReply {
     std::string got;
 };
 
+// Properties read from an object lack one the caller needs, as when the
+// object was built from an older declaration of the interface.
+struct [[=err::display("{interface} has no property {property}")]]
+MissingProperty {
+    std::string interface;
+    // Its D-Bus name, such as Temperature.
+    std::string property;
+};
+
 // Where call(), get() and set() go: the object at `path` of the connection
 // that owns `destination`.
 struct Target {
@@ -111,6 +120,41 @@ struct UnrefMessage {
 
 // A message, holding a reference to it.
 using Message = std::unique_ptr<sd_bus_message, UnrefMessage>;
+
+// A value of one of the types properties can have.
+using Value = std::variant<bool, std::int32_t, std::uint32_t, std::string>;
+
+// Properties by D-Bus name, as GetAll and PropertiesChanged give them.
+using Properties = std::map<std::string, Value, std::less<>>;
+
+// A PropertiesChanged signal, or a GetAll reply, as read for interface T.
+// `serial` is the message's serial number from `sender`, whose later messages
+// have higher ones.
+struct Snapshot {
+    Properties values;
+    std::string sender;
+    std::uint64_t serial;
+};
+
+// A NameOwnerChanged signal: `name` went from `old_owner` to `new_owner`,
+// unique names, each empty for none.
+struct OwnerChange {
+    std::string name;
+    std::string old_owner;
+    std::string new_owner;
+};
+
+// A rule for the signals a Subscription receives (D-Bus Specification,
+// "Match Rules"). Names hold no quotes.
+struct Rule {
+    std::string sender;
+    std::string path;
+    std::string interface;
+    std::string member;
+    // The first argument, which for NameOwnerChanged is the name and for
+    // PropertiesChanged the interface.
+    std::string arg0 = {};
+};
 
 } // namespace mired::dbus
 
@@ -262,9 +306,6 @@ struct DeleteRegistration {
     auto operator()(Registration* registration) const noexcept -> void;
 };
 
-// A property's value, as kept to see whether it changed.
-using Value = std::variant<bool, std::int32_t, std::uint32_t, std::string>;
-
 // How to read one of an object's properties.
 struct PropertyRead {
     // The D-Bus name.
@@ -328,6 +369,11 @@ public:
     // says no Hello and has no name. The connection completes while run()
     // runs, and calls made before then wait for it.
     static auto connect_to_peer(const std::string& address) -> err::Result<Bus>;
+
+    // To the bus at `address`, a D-Bus address, trusting its peers as user()
+    // does the session bus's: any of them may call methods and set
+    // properties. So only for a bus whose peers are all the same user.
+    static auto connect(const std::string& address) -> err::Result<Bus>;
 
     // Takes over `bus`, a started connection, such as one sd-bus was told to
     // serve as the bus end of.
@@ -1149,6 +1195,142 @@ auto set(Bus& bus, Target target, PropertyType<Getter> value) -> event::Task<> {
     if (auto checked = check_reply(reply->get(), member, ""); !checked) {
         co_yield ex::with_error(std::move(checked).error());
     }
+}
+
+} // namespace mired::dbus
+
+namespace mired::dbus {
+
+// The entries of the a{sv} `message` is at whose names are among `known`,
+// the properties of `interface`; others are skipped, so a client reads what
+// its declaration of the interface knows. Fails with UnexpectedReply if a
+// known one has another type.
+auto read_dictionary(
+    sd_bus_message* message,
+    std::string_view interface,
+    std::span<const PropertyText> known
+) -> err::Result<Properties>;
+
+// A Snapshot of `values`, read from `message`, with its sender and serial
+// number.
+auto snapshot_of(sd_bus_message* message, Properties values) -> Snapshot;
+
+} // namespace mired::dbus
+
+export namespace mired::dbus {
+
+// The signals that match some rules, as a connection to a bus receives
+// them: from when the bus has confirmed the rules until the Subscription
+// is destroyed, which has to happen before the Bus is. Only on connections
+// to a bus, which confirm rules; a peer connection never would.
+//
+//     auto changes = co_await dbus::Subscription::add(bus, rules);
+//     auto signal = co_await changes.next();
+class Subscription {
+public:
+    // Asks the bus to send the signals that match any of `rules`, and
+    // completes once it has confirmed every rule, so signals sent from then
+    // on arrive. Fails with CallFailed if the bus refuses one.
+    static auto add(Bus& bus, std::vector<Rule> rules) -> event::Task<Subscription>;
+
+    Subscription(Subscription&&) noexcept;
+    auto operator=(Subscription&&) noexcept -> Subscription&;
+    ~Subscription();
+
+    // The next signal, in the order they arrived; waits for one if none
+    // is waiting.
+    auto next() -> event::Task<Message>;
+
+    struct State;
+
+private:
+    explicit Subscription(std::unique_ptr<State> state);
+
+    std::unique_ptr<State> state_;
+};
+
+// Reads the NameOwnerChanged signal `signal`.
+auto read_owner_change(const Message& signal) -> err::Result<OwnerChange>;
+
+// The member a message calls or signals, such as PropertiesChanged.
+auto member_of(const Message& message) -> std::string_view;
+
+// Reads the PropertiesChanged signal `signal` for interface T: the changed
+// properties its declaration knows. A signal for another interface changes
+// nothing. Fails with UnexpectedReply if one of them has another type.
+template <typename T>
+auto read_changes(const Message& signal) -> err::Result<Snapshot> {
+    static_assert(check_interface<T>().empty(), check_interface<T>());
+    const char* interface = nullptr;
+    if (const int result = sd_bus_message_read(signal.get(), "s", &interface); result < 0) {
+        return std::unexpected(failure("sd_bus_message_read", result));
+    }
+    if (std::string_view(interface) != interface_name<T>.name.view()) {
+        return snapshot_of(signal.get(), {});
+    }
+    auto values = read_dictionary(signal.get(), interface_name<T>.name.view(), property_texts<T>);
+    if (!values) {
+        return std::unexpected(std::move(values).error());
+    }
+    return snapshot_of(signal.get(), std::move(*values));
+}
+
+// Reads every property of T that `target`'s object has, with GetAll, as
+// call() calls methods. Fails with UnexpectedReply if one has another type.
+template <typename T>
+auto get_all(Bus& bus, Target target) -> event::Task<Snapshot> {
+    static_assert(check_interface<T>().empty(), check_interface<T>());
+    const char* interface = interface_name<T>.name.text;
+    auto message = call_to(bus, target, "org.freedesktop.DBus.Properties", "GetAll");
+    if (!message) {
+        co_yield ex::with_error(std::move(message).error());
+    }
+    if (const int result = sd_bus_message_append(message->get(), "s", interface); result < 0) {
+        co_yield ex::with_error(failure("sd_bus_message_append", result));
+    }
+    auto reply = co_await event::into_result(call(std::move(*message)));
+    if (!reply) {
+        co_yield ex::with_error(std::move(reply).error());
+    }
+    const auto member = std::format("{}.GetAll", interface);
+    if (auto checked = check_reply(reply->get(), member, "a{sv}"); !checked) {
+        co_yield ex::with_error(std::move(checked).error());
+    }
+    auto values = read_dictionary(reply->get(), interface, property_texts<T>);
+    if (!values) {
+        co_yield ex::with_error(std::move(values).error());
+    }
+    co_return snapshot_of(reply->get(), std::move(*values));
+}
+
+// The value of the property `Getter` in `properties`, if they have it.
+template <std::meta::info Getter>
+auto value_of(const Properties& properties) -> std::optional<PropertyType<Getter>> {
+    static_assert(check_member<Getter>(^^Property), "value_of takes a dbus::property");
+    const auto found = properties.find(client_property_text<Getter>.member.view());
+    if (found == properties.end()) {
+        return std::nullopt;
+    }
+    if (const auto* value = std::get_if<PropertyType<Getter>>(&found->second)) {
+        return *value;
+    }
+    return std::nullopt;
+}
+
+// The value of the property `Getter` in `properties`. Fails with
+// MissingProperty if they don't have it.
+template <std::meta::info Getter>
+auto require(const Properties& properties) -> err::Result<PropertyType<Getter>> {
+    static_assert(check_member<Getter>(^^Property), "require takes a dbus::property");
+    if (auto value = value_of<Getter>(properties)) {
+        return *value;
+    }
+    return err::fail(
+        MissingProperty{
+            .interface = interface_name<InterfaceOf<Getter>>.name.text,
+            .property = client_property_text<Getter>.member.text,
+        }
+    );
 }
 
 } // namespace mired::dbus
