@@ -35,6 +35,8 @@ struct BusDaemon::State {
     std::set<std::string, std::less<>> taken;
     std::set<std::string, std::less<>> denied;
     std::set<std::string, std::less<>> owned;
+    std::map<std::string, Activation, std::less<>> absent;
+    Slot unowned;
     std::vector<NameRequest> requests;
     std::vector<PropertiesChanged> changes;
     // Readable after each PropertiesChanged signal and RequestName call, for
@@ -157,6 +159,44 @@ auto handle_signal(sd_bus_message* message, void* userdata, sd_bus_error*) -> in
     return 0;
 }
 
+// Answers calls to names nothing owns as dbus-broker and dbus-daemon do:
+// NameHasNoOwner without auto-start, and with it, as the name's Activation
+// says.
+auto handle_unowned(sd_bus_message* message, void* userdata, sd_bus_error*) -> int {
+    auto& state = *static_cast<State*>(userdata);
+    const char* destination = sd_bus_message_get_destination(message);
+    if (sd_bus_message_is_method_call(message, nullptr, nullptr) <= 0 || destination == nullptr) {
+        return 0;
+    }
+    const auto absent = state.absent.find(destination);
+    if (absent == state.absent.end()) {
+        return 0;
+    }
+    if (sd_bus_message_get_auto_start(message) <= 0) {
+        sd_bus_reply_method_errorf(
+            message,
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "Name \"%s\" does not exist",
+            destination
+        );
+    } else if (absent->second == Activation::unprovided) {
+        sd_bus_reply_method_errorf(
+            message,
+            "org.freedesktop.DBus.Error.ServiceUnknown",
+            "The name %s was not provided by any .service files",
+            destination
+        );
+    } else {
+        sd_bus_reply_method_errorf(
+            message,
+            "org.freedesktop.DBus.Error.NameHasNoOwner",
+            "Could not activate remote peer '%s': startup job failed",
+            destination
+        );
+    }
+    return 1;
+}
+
 auto handle_peer(sd_bus_message* message, void*, sd_bus_error*) -> int {
     if (sd_bus_message_is_method_call(message, "test.Peer", "Ping") > 0) {
         return sd_bus_reply_method_return(message, nullptr);
@@ -197,7 +237,12 @@ BusDaemon::BusDaemon() : state_(std::make_unique<State>()) {
     const int peer_added = sd_bus_add_object(bus, &peer, "/test", &handle_peer, nullptr);
     sd_bus_slot* signals = nullptr;
     const int filter_added = sd_bus_add_filter(bus, &signals, &handle_signal, state_.get());
-    contract_assert(driver_added >= 0 && peer_added >= 0 && filter_added >= 0);
+    sd_bus_slot* unowned = nullptr;
+    const int unowned_added = sd_bus_add_filter(bus, &unowned, &handle_unowned, state_.get());
+    contract_assert(
+        driver_added >= 0 && peer_added >= 0 && filter_added >= 0 && unowned_added >= 0
+    );
+    state_->unowned.reset(unowned);
     state_->driver.reset(driver);
     state_->peer.reset(peer);
     state_->signals.reset(signals);
@@ -297,6 +342,10 @@ auto BusDaemon::give_away(std::string name) -> void {
 
 auto BusDaemon::deny(std::string name) -> void {
     state_->denied.insert(std::move(name));
+}
+
+auto BusDaemon::absent(std::string name, Activation activation) -> void {
+    state_->absent.insert_or_assign(std::move(name), activation);
 }
 
 auto BusDaemon::name_requests() const -> const std::vector<NameRequest>& {

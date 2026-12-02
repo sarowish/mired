@@ -1,6 +1,7 @@
 // The mired executable: reads the command line, then runs the daemon on the
 // Wayland display and the session bus until SIGINT or SIGTERM: a
 // transition back unless the session is ending, cut short by a second one.
+// `mired ctl` instead controls a running mired (mired.ctl).
 #include <signal.h>
 #include <string.h>
 
@@ -10,6 +11,7 @@
 import std;
 import mired.cli;
 import mired.color;
+import mired.ctl;
 import mired.daemon;
 import mired.dbus;
 import mired.err;
@@ -24,6 +26,7 @@ namespace {
 
 namespace cli = mired::cli;
 namespace color = mired::color;
+namespace ctl = mired::ctl;
 namespace daemon = mired::daemon;
 namespace dbus = mired::dbus;
 namespace event = mired::event;
@@ -55,6 +58,11 @@ Options {
     [[=cli::short_name('v'),
       =cli::help("Log debug messages")]]
     bool verbose = false;
+
+    // Each a client of the daemon, instead of running it, so none goes with
+    // the flags above.
+    [[=cli::commands, =cli::exclusive]]
+    std::optional<std::variant<ctl::Ctl>> command;
 };
 
 auto signal_name(int number) -> const char* {
@@ -138,27 +146,41 @@ auto output(std::string_view text) -> int {
 
 auto main(int argc, char** argv) -> int {
     const std::vector<std::string_view> args(argv + 1, argv + argc);
-    const auto parsed = cli::parse<Options>(args);
+    const auto parsed = cli::parse<Options>(program, args);
     if (!parsed) {
-        // As CLI tools commonly print it; 2 is LSB's "invalid arguments".
+        // 2 is LSB's "invalid arguments".
+        const auto* misuse = parsed.error().as<cli::Misuse>();
+        // parse fails only with a Misuse, which says why.
+        if (misuse == nullptr || !misuse->source) {
+            io::print_error(std::format("error: {}\n", parsed.error()));
+            return 2;
+        }
+        // As CLI tools commonly print it, for the command it failed for.
         io::print_error(
             std::format(
                 "error: {}\n\n{}\n\nTry '{} --help' for more information.\n",
-                parsed.error(),
-                cli::usage(program),
-                program
+                *misuse->source,
+                misuse->usage,
+                misuse->command
             )
         );
         return 2;
     }
     switch (parsed->action) {
     case cli::Action::help:
-        return output(cli::help_text<Options>(program));
+        return output(parsed->help);
     case cli::Action::version:
         return output(std::format("{} {}\n", program, MIRED_VERSION));
     case cli::Action::run:
         break;
     }
-    log::init(parsed->options.verbose ? log::Level::debug : log::Level::info);
-    return run(parsed->options);
+    const auto& options = parsed->options;
+    if (options.command) {
+        return std::visit(
+            [](const ctl::Ctl& command) { return ctl::execute(command); },
+            *options.command
+        );
+    }
+    log::init(options.verbose ? log::Level::debug : log::Level::info);
+    return run(options);
 }

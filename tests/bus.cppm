@@ -42,6 +42,15 @@ struct PropertiesChanged {
     std::uint64_t cookie;
 };
 
+// How a bus answers a call that allows auto-start, to a name nothing owns.
+enum class Activation {
+    // No service file provides the name: ServiceUnknown.
+    unprovided,
+    // One does, but starting it fails: NameHasNoOwner, with the reason, as
+    // dbus-broker says.
+    failing,
+};
+
 // A RequestName call the daemon received.
 struct NameRequest {
     std::string name;
@@ -75,6 +84,11 @@ public:
     // Answers requests for `name` with an AccessDenied error, as a bus does
     // for names its policy keeps from the client.
     auto deny(std::string name) -> void;
+
+    // Answers the client's calls to `name` as a bus does when nothing owns
+    // it: NameHasNoOwner for calls without auto-start, and as `activation`
+    // says for those with it.
+    auto absent(std::string name, Activation activation = Activation::unprovided) -> void;
 
     // Every RequestName received, in order.
     auto name_requests() const -> const std::vector<NameRequest>&;

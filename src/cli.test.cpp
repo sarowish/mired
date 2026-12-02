@@ -50,7 +50,15 @@ Options {
 };
 
 auto parse(std::initializer_list<std::string_view> args) -> err::Result<cli::Parsed<Options>> {
-    return cli::parse<Options>(std::span(args.begin(), args.size()));
+    return cli::parse<Options>("mired", std::span(args.begin(), args.size()));
+}
+
+// What a Misuse says went wrong; any other error as it is.
+auto cause(err::Error error) -> err::Error {
+    if (const auto* misuse = error.as<cli::Misuse>(); misuse != nullptr && misuse->source) {
+        return *misuse->source;
+    }
+    return error;
 }
 
 // The options from `args`, which must parse and ask to run.
@@ -73,7 +81,7 @@ auto error(std::initializer_list<std::string_view> args) -> err::Error {
     if (parsed) {
         return err::Error(NoError{});
     }
-    return std::move(parsed).error();
+    return cause(std::move(parsed).error());
 }
 
 TEST(Parse, NoArgumentsLeaveEveryFlagUnset) {
@@ -184,9 +192,9 @@ struct Timing {
 
 auto wait_for(std::string_view value) -> err::Result<std::optional<std::chrono::milliseconds>> {
     const std::array<std::string_view, 2> args{"--wait", value};
-    auto parsed = cli::parse<Timing>(args);
+    auto parsed = cli::parse<Timing>("mired", args);
     if (!parsed) {
-        return std::unexpected(std::move(parsed).error());
+        return std::unexpected(cause(std::move(parsed).error()));
     }
     return parsed->options.wait;
 }
@@ -342,7 +350,8 @@ static_assert(cli::check_options<BuiltIn>() == "version is a built-in flag");
 static_assert(cli::check_options<WrongType>() == "count must be a bool or a std::optional");
 static_assert(
     cli::check_options<NeedsParseWith>()
-    == "temperature needs cli::parse_with: its value isn't an integer, a string or a duration"
+    == "temperature needs cli::parse_with: its value isn't an integer, a string, a duration or "
+       "an enum"
 );
 static_assert(
     cli::check_options<ParseWithWrongResult>()
@@ -350,15 +359,312 @@ static_assert(
 );
 static_assert(
     cli::check_options<ParseWithWrongArgument>()
-    == "temperature: cli::parse_with's function must take an integer, a string or a duration"
+    == "temperature: cli::parse_with's function must take an integer, a string, a duration or "
+       "an enum"
 );
 static_assert(
     cli::check_options<SwitchWithValueName>() == "verbose is a switch, so it takes no value"
 );
 static_assert(cli::check_options<ReservedShortName>() == "hush: -h is a built-in flag");
 static_assert(cli::check_options<SameShortName>() == "vivid: -v is taken");
+static_assert(cli::check_options<PunctuationShortName>() == "dash: a short name must be a letter");
+
+// A digit can't name a flag: `-5` is a value.
+struct DigitShortName {
+    [[=cli::help("a"), =cli::short_name('5')]]
+    bool fifth = false;
+};
+
+static_assert(cli::check_options<DigitShortName>() == "fifth: a short name must be a letter");
+
+// Commands and positional fields.
+
+enum class Mode {
+    on,
+    off,
+    toggle,
+};
+
+struct [[=cli::about("Shows the level.")]]
+Show {
+    [[=cli::short_name('a'), =cli::help("Show everything")]]
+    bool all = false;
+};
+
+struct [[=cli::about("Sets the level.")]]
+SetLevel {
+    [[=cli::positional, =cli::help("The level")]]
+    std::optional<std::int32_t> level;
+
+    [[=cli::positional, =cli::help("The mode")]]
+    std::optional<Mode> mode;
+
+    [[=cli::help("Take this long")]]
+    std::optional<std::chrono::milliseconds> wait;
+};
+
+struct [[=cli::about("Runs tools.")]]
+Tool {
+    [[=cli::short_name('v'), =cli::help("Log more")]]
+    bool verbose = false;
+
+    [[=cli::commands]]
+    std::optional<std::variant<Show, SetLevel>> command;
+};
+
+// Its command can't be left out.
+struct Control {
+    [[=cli::commands]]
+    std::variant<Show, SetLevel> command;
+};
+
+// Its flags are for running without a command.
+struct Server {
+    [[=cli::short_name('v'), =cli::help("Log more")]]
+    bool verbose = false;
+
+    [[=cli::help("Listen here"), =cli::value_name("address")]]
+    std::optional<std::string> listen;
+
+    [[=cli::commands, =cli::exclusive]]
+    std::optional<std::variant<Show, SetLevel>> command;
+};
+
+template <typename T>
+auto parse_as(
+    std::string_view program,
+    std::initializer_list<std::string_view> args
+) -> err::Result<cli::Parsed<T>> {
+    return cli::parse<T>(program, std::span(args.begin(), args.size()));
+}
+
+auto tool(std::initializer_list<std::string_view> args) -> Tool {
+    const auto parsed = parse_as<Tool>("tool", args);
+    if (!parsed) {
+        ADD_FAILURE() << std::format("{}", parsed.error());
+        return {};
+    }
+    EXPECT_EQ(parsed->action, cli::Action::run);
+    return parsed->options;
+}
+
+TEST(Commands, ACommandTakesTheArgumentsAfterItsName) {
+    EXPECT_EQ(tool({}).command, std::nullopt);
+
+    const auto shown = tool({"-v", "show", "--all"});
+    EXPECT_TRUE(shown.verbose);
+    ASSERT_TRUE(shown.command.has_value());
+    ASSERT_TRUE(std::holds_alternative<Show>(*shown.command));
+    EXPECT_TRUE(std::get<Show>(*shown.command).all);
+
+    // Named in kebab-case; a value starting with `-` and a digit is a value.
+    const auto set = tool({"set-level", "-500", "--wait", "1s", "toggle"});
+    ASSERT_TRUE(set.command.has_value());
+    ASSERT_TRUE(std::holds_alternative<SetLevel>(*set.command));
+    const auto& level = std::get<SetLevel>(*set.command);
+    EXPECT_EQ(level.level, std::optional(-500));
+    EXPECT_EQ(level.mode, std::optional(Mode::toggle));
+    EXPECT_EQ(level.wait, std::optional(std::chrono::milliseconds(1000)));
+
+    // After `--`, what looks like a flag is a value too.
+    const auto dashed = tool({"set-level", "--", "-1"});
+    EXPECT_EQ(std::get<SetLevel>(*dashed.command).level, std::optional(-1));
+}
+
+// The error from `args` for T, which must fail to parse with a Misuse.
+template <typename T>
+auto misuse(
+    std::string_view program,
+    std::initializer_list<std::string_view> args
+) -> std::optional<cli::Misuse> {
+    auto parsed = parse_as<T>(program, args);
+    if (parsed) {
+        ADD_FAILURE() << "parsed without an error";
+        return std::nullopt;
+    }
+    const auto* found = parsed.error().template as<cli::Misuse>();
+    if (found == nullptr) {
+        ADD_FAILURE() << std::format("not a Misuse: {}", parsed.error());
+        return std::nullopt;
+    }
+    return *found;
+}
+
+TEST(Commands, ErrorsNameTheCommandTheyHappenedIn) {
+    struct Case {
+        std::initializer_list<std::string_view> args;
+        std::string command;
+        std::string usage;
+        std::string message;
+    };
+    const std::array<Case, 7> cases{{
+        {{"bogus"},
+            "tool",
+            "Usage: tool [options] [<command>]",
+            "unknown command \"bogus\"; expected show or set-level"},
+        // Flags go with the command they follow.
+        {{"show", "-v"}, "tool show", "Usage: tool show [options]", "unknown flag -v"},
+        {{"set-level", "1", "on", "2"},
+            "tool set-level",
+            "Usage: tool set-level [options] [<level>] [<on|off|toggle>]",
+            "unexpected argument \"2\""},
+        {{"set-level", "high"},
+            "tool set-level",
+            "Usage: tool set-level [options] [<level>] [<on|off|toggle>]",
+            "invalid value \"high\" for <level>: expected an integer from -2147483648 to "
+            "2147483647"},
+        {{"set-level", "1", "maybe"},
+            "tool set-level",
+            "Usage: tool set-level [options] [<level>] [<on|off|toggle>]",
+            "invalid value \"maybe\" for <on|off|toggle>: expected on, off or toggle"},
+        {{"show", "--all=yes"},
+            "tool show",
+            "Usage: tool show [options]",
+            "--all doesn't take a value"},
+        // `--` ends the flags in the commands after it too.
+        {{"--", "show", "--all"},
+            "tool show",
+            "Usage: tool show [options]",
+            "unexpected argument \"--all\""},
+    }};
+    for (const auto& [args, command, usage, message] : cases) {
+        const auto found = misuse<Tool>("tool", args);
+        ASSERT_TRUE(found.has_value());
+        EXPECT_EQ(found->command, command);
+        EXPECT_EQ(found->usage, usage);
+        ASSERT_TRUE(found->source.has_value());
+        EXPECT_EQ(std::format("{}", *found->source), message);
+    }
+}
+
+TEST(Commands, ARequiredCommandCantBeLeftOut) {
+    const auto found = misuse<Control>("control", {});
+    ASSERT_TRUE(found.has_value());
+    EXPECT_EQ(found->usage, "Usage: control [options] <command>");
+    ASSERT_TRUE(found->source.has_value());
+    EXPECT_EQ(std::format("{}", *found->source), "expected a command: show or set-level");
+}
+
+TEST(Commands, AnExclusiveCommandCantBeGivenWithItsParentsFlags) {
+    // The first flag given, as typed.
+    for (const auto& [args, flag] :
+        std::initializer_list<std::pair<std::initializer_list<std::string_view>, std::string>>{
+            {{"-v", "show"}, "-v"},
+            {{"--listen=here", "-v", "show"}, "--listen"},
+        })
+    {
+        const auto found = misuse<Server>("server", args);
+        ASSERT_TRUE(found.has_value());
+        EXPECT_EQ(found->command, "server");
+        ASSERT_TRUE(found->source.has_value());
+        EXPECT_EQ(std::format("{}", *found->source), flag + " doesn't go with a command");
+    }
+    for (const auto& args :
+        std::initializer_list<std::initializer_list<std::string_view>>{
+            {"-v", "--listen", "here"},
+            {"show", "--all"},
+        })
+    {
+        const auto parsed = parse_as<Server>("server", args);
+        EXPECT_TRUE(parsed.has_value()) << std::format("{}", parsed.error());
+    }
+}
+
+TEST(Commands, HelpIsTheHelpOfTheCommandItFollows) {
+    const auto help = [](std::initializer_list<std::string_view> args) {
+        const auto parsed = parse_as<Tool>("tool", args);
+        EXPECT_TRUE(parsed.has_value());
+        EXPECT_EQ(parsed ? parsed->action : cli::Action::run, cli::Action::help);
+        return parsed ? parsed->help : std::string();
+    };
+    EXPECT_EQ(
+        help({"--help"}),
+        "Runs tools.\n"
+        "\n"
+        "Usage: tool [options] [<command>]\n"
+        "\n"
+        "Commands:\n"
+        "  show           Shows the level\n"
+        "  set-level      Sets the level\n"
+        "\n"
+        "Options:\n"
+        "  -v, --verbose  Log more\n"
+        "  -h, --help     Print this help\n"
+        "  -V, --version  Print the version\n"
+    );
+    EXPECT_EQ(
+        help({"set-level", "5", "-h"}),
+        "Sets the level.\n"
+        "\n"
+        "Usage: tool set-level [options] [<level>] [<on|off|toggle>]\n"
+        "\n"
+        "Arguments:\n"
+        "  <level>            The level\n"
+        "  <on|off|toggle>    The mode\n"
+        "\n"
+        "Options:\n"
+        "      --wait <wait>  Take this long\n"
+        "  -h, --help         Print this help\n"
+        "  -V, --version      Print the version\n"
+    );
+}
+
+struct CommandsAndPositionals {
+    [[=cli::positional, =cli::help("a")]]
+    std::optional<std::int32_t> level;
+    [[=cli::commands]]
+    std::variant<Show> command;
+};
+struct HelpOnCommands {
+    [[=cli::commands, =cli::help("a")]]
+    std::variant<Show> command;
+};
+struct ExclusiveFlag {
+    [[=cli::help("a"), =cli::exclusive]]
+    bool verbose = false;
+};
+struct CommandsOfNothing {
+    [[=cli::commands]]
+    std::optional<Show> command;
+};
+struct TwoCommands {
+    [[=cli::commands]]
+    std::variant<Show> first;
+    [[=cli::commands]]
+    std::variant<SetLevel> second;
+};
+struct RequiredPositional {
+    [[=cli::positional, =cli::help("a")]]
+    std::int32_t level = 0;
+};
+struct NamedPositional {
+    [[=cli::positional, =cli::help("a"), =cli::short_name('l')]]
+    std::optional<std::int32_t> level;
+};
+
+static_assert(cli::check_options<Tool>().empty());
+static_assert(cli::check_options<SetLevel>().empty());
 static_assert(
-    cli::check_options<PunctuationShortName>() == "dash: a short name must be a letter or a digit"
+    cli::check_options<CommandsAndPositionals>()
+    == "CommandsAndPositionals has both commands and positional fields"
+);
+static_assert(
+    cli::check_options<HelpOnCommands>() == "command: cli::commands takes no other annotation"
+);
+static_assert(
+    cli::check_options<ExclusiveFlag>() == "verbose: cli::exclusive goes only with cli::commands"
+);
+static_assert(
+    cli::check_options<CommandsOfNothing>()
+    == "command: cli::commands goes on a std::variant of command structs, or a std::optional of "
+       "one"
+);
+static_assert(cli::check_options<TwoCommands>() == "TwoCommands has more than one cli::commands");
+static_assert(
+    cli::check_options<RequiredPositional>() == "level: a positional field must be a std::optional"
+);
+static_assert(
+    cli::check_options<NamedPositional>() == "level is positional, so it takes no short name"
 );
 
 } // namespace

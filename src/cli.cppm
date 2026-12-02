@@ -10,9 +10,12 @@
 //
 //         [[=cli::short_name('v'), =cli::help("Log debug messages")]]
 //         bool verbose = false;
+//
+//         [[=cli::commands]]
+//         std::optional<std::variant<Ctl>> command;
 //     };
 //
-//     auto parsed = cli::parse<Options>(args);
+//     auto parsed = cli::parse<Options>("mired", args);
 //
 // A `bool` field is a switch; a `std::optional<T>` field takes a value. Each
 // field's long name is its name with `_` as `-`. Flags take the forms GNU
@@ -22,9 +25,23 @@
 // flags. `-h, --help` and `-V, --version` are built in, and end parsing
 // where they appear.
 //
-// Integers, strings and durations are read without cli::parse_with. A
-// duration, a std::chrono::milliseconds, is written with its unit: `500ms`,
-// `1.5s`, or a bare `0`.
+// A `std::optional<T>` field annotated cli::positional takes the next
+// argument that isn't a flag, in the order the fields are declared. An
+// argument that starts with `-` and a digit, such as `-500`, is a value, not
+// a flag, so short names are letters.
+//
+// A field annotated cli::commands holds a std::variant of command structs,
+// each parsed like the options struct from the arguments after its name;
+// as a std::optional, the command can be left out. A command is named after
+// its type, CamelCase as kebab-case (`Ctl` is `ctl`), and its cli::about
+// describes it in its parent's --help. A struct has commands or positional
+// fields, not both, and its flags go before its command. With cli::exclusive
+// too, a command can't be given with the struct's own flags.
+//
+// Integers, strings, durations and enums are read without cli::parse_with.
+// A duration, a std::chrono::milliseconds, is written with its unit:
+// `500ms`, `1.5s`, or a bare `0`. An enum is written as one of its
+// enumerators' names.
 export module mired.cli;
 
 import std;
@@ -57,7 +74,15 @@ struct ParseWith {
     Result (*function)(Argument);
 };
 
-// On the options struct: the sentence --help starts with.
+struct Positional {};
+
+struct Commands {};
+
+struct Exclusive {};
+
+// On the options struct or a command: the sentence --help starts with. A
+// command's, without its final period, also describes it in its parent's
+// --help.
 consteval auto about(const char* text) -> About {
     return {reflect::FixedString<256>(text)};
 }
@@ -67,23 +92,37 @@ consteval auto short_name(char name) -> ShortName {
     return {name};
 }
 
-// A flag's description in --help. Every flag needs one.
+// A flag's or positional field's description in --help. Every one needs
+// one.
 consteval auto help(const char* text) -> Help {
     return {reflect::FixedString<256>(text)};
 }
 
-// What --help calls a flag's value: `<kelvin>`. Defaults to the long name.
+// What --help calls a value: `<kelvin>`. Defaults to an enum's choices,
+// such as `on|off`, or else to the field's long name.
 consteval auto value_name(const char* text) -> ValueName {
     return {reflect::FixedString<256>(text)};
 }
 
-// Turns a flag's text into its value with `function`: the text is parsed as
-// the function's parameter type, and the function returns the value or an
-// error. For `std::optional<T>` fields, `function` returns err::Result<T>.
+// Turns a value's text into its value with `function`: the text is parsed
+// as the function's parameter type, and the function returns the value or
+// an error. For `std::optional<T>` fields, `function` returns
+// err::Result<T>.
 template <typename Result, typename Argument>
 consteval auto parse_with(Result (*function)(Argument)) -> ParseWith<Result, Argument> {
     return {function};
 }
+
+// On a `std::optional<T>` field: a value given by position, not by a flag.
+inline constexpr Positional positional{};
+
+// On a std::variant of command structs, or a std::optional of one: the
+// command the arguments name.
+inline constexpr Commands commands{};
+
+// With cli::commands: a command can't be given with this struct's own flags,
+// as when they're for what the program does without one.
+inline constexpr Exclusive exclusive{};
 
 struct [[=err::display("unknown flag {flag}")]]
 UnknownFlag {
@@ -100,6 +139,7 @@ UnexpectedValue {
     std::string flag;
 };
 
+// `flag` is the flag as typed, or a positional value's name, as `<kelvin>`.
 struct [[=err::display("invalid value \"{value}\" for {flag}")]]
 InvalidValue {
     std::string flag;
@@ -123,6 +163,40 @@ ExpectedDuration {
     std::int32_t max_ms;
 };
 
+// `choices` lists an enum's names, as `on, off or toggle`.
+struct [[=err::display("expected {choices}")]]
+ExpectedChoice {
+    std::string choices;
+};
+
+struct [[=err::display("unknown command \"{command}\"; expected {commands}")]]
+UnknownCommand {
+    std::string command;
+    std::string commands;
+};
+
+struct [[=err::display("expected a command: {commands}")]]
+MissingCommand {
+    std::string commands;
+};
+
+// `flag` is the first of the struct's own flags given, which a command marked
+// cli::exclusive can't be given with.
+struct [[=err::display("{flag} doesn't go with a command")]]
+FlagWithCommand {
+    std::string flag;
+};
+
+// What every failure to parse is: the arguments are wrong for `command`,
+// such as `mired ctl temperature`, whose usage line is `usage`; `source`
+// says how.
+struct [[=err::display("invalid arguments for {command}")]]
+Misuse {
+    std::string command;
+    std::string usage;
+    std::optional<err::Error> source = {};
+};
+
 // What the command line asks for.
 enum class Action {
     run,
@@ -135,10 +209,9 @@ struct Parsed {
     Action action = Action::run;
     // Complete only for Action::run: help and version end parsing early.
     Options options{};
+    // For Action::help, the --help text of the command it was asked of.
+    std::string help;
 };
-
-// "Usage: <program> [options]".
-auto usage(std::string_view program) -> std::string;
 
 } // namespace mired::cli
 
@@ -152,22 +225,55 @@ struct Spec {
     bool takes_value = false;
 };
 
-// Stores flag `index`'s value, given as `value` to `flag` (as typed), into
-// the options at `options`.
-struct Assign {
-    void* options;
-    auto (*call)(void* options, std::size_t index, std::string_view flag, std::string_view value)
-        -> err::Result<void>;
+// What scanning found besides the action: the command as far as it went,
+// such as `mired ctl temperature`, and the help text if help was asked for.
+struct Report {
+    std::string command;
+    std::string help = {};
+    // Whether `--` has ended the flags, for the commands after it too.
+    bool flags_ended = false;
 };
 
-// Reads `args` against `specs`, assigning each flag as it comes.
+// One struct of a command line, the options struct or a command, as the
+// scanner sees it. `options` points to the struct being filled.
+struct Level {
+    std::span<const Spec> specs;
+    std::size_t positionals = 0;
+    // Command names; empty without commands.
+    std::span<const std::string_view> commands;
+    bool command_required = false;
+    // Whether a command can't be given with this level's flags.
+    bool exclusive = false;
+    void* options;
+    // Stores flag `index`'s value, given as `value` to `flag` (as typed).
+    auto (*assign)(void* options, std::size_t index, std::string_view flag, std::string_view value)
+        -> err::Result<void>;
+    // Stores positional field `index`'s value.
+    auto (*assign_positional)(void* options, std::size_t index, std::string_view value)
+        -> err::Result<void>;
+    // Starts command `index` and scans `rest` for it.
+    auto (*enter)(
+        void* options,
+        std::size_t index,
+        std::span<const std::string_view> rest,
+        Report& report
+    ) -> err::Result<Action>;
+    // The level's --help text and usage line, for `command`.
+    auto (*help)(std::string_view command) -> std::string;
+    auto (*usage)(std::string_view command) -> std::string;
+};
+
+// Reads `args` for `level`, filling its struct as flags and values come,
+// and entering a command when one is named. Every failure is a Misuse for
+// the command it happened in.
 auto scan(
     std::span<const std::string_view> args,
-    std::span<const Spec> specs,
-    Assign assign
+    const Level& level,
+    Report& report
 ) -> err::Result<Action>;
 
-// A line of --help: the flags column and the description.
+// A line of --help: the flags, value or command column, and the
+// description.
 struct Row {
     std::string flags;
     std::string_view help;
@@ -175,9 +281,14 @@ struct Row {
 
 auto render_help(
     std::string_view about,
-    std::string_view program,
-    std::span<const Row> rows
+    std::string_view usage,
+    std::span<const Row> arguments,
+    std::span<const Row> commands,
+    std::span<const Row> options
 ) -> std::string;
+
+// `names` as `a, b or c`.
+auto list_choices(std::span<const std::string_view> names) -> std::string;
 
 // The member's parse_with annotations.
 consteval auto parse_with_annotations(std::meta::info member) -> std::vector<std::meta::info> {
@@ -203,14 +314,21 @@ consteval auto is_optional(std::meta::info type) -> bool {
            && std::meta::template_of(type) == ^^std::optional;
 }
 
+consteval auto is_variant(std::meta::info type) -> bool {
+    return std::meta::has_template_arguments(type)
+           && std::meta::template_of(type) == ^^std::variant;
+}
+
 // An alias to reflect: std's is a using-declaration, which `^^` can't take.
 using Milliseconds = std::chrono::milliseconds;
 
-// A type the parser reads by itself: an integer, a string or a duration.
+// A type the parser reads by itself: an integer, a string, a duration or an
+// enum.
 consteval auto is_builtin(std::meta::info type) -> bool {
     const auto real = std::meta::dealias(type);
     return real == std::meta::dealias(^^std::string) || real == std::meta::dealias(^^Milliseconds)
-           || (std::meta::is_integral_type(real) && real != ^^bool);
+           || (std::meta::is_integral_type(real) && real != ^^bool)
+           || std::meta::is_enum_type(real);
 }
 
 // `text` as a duration: digits, optionally a decimal point and more digits,
@@ -228,9 +346,110 @@ consteval auto long_name(std::meta::info member) -> Name {
     return name;
 }
 
+// A command's name: its type's name, CamelCase as kebab-case.
+consteval auto command_name(std::meta::info type) -> Name {
+    std::string name;
+    for (const char c : std::meta::identifier_of(type)) {
+        if ('A' <= c && c <= 'Z') {
+            if (!name.empty()) {
+                name += '-';
+            }
+            name += static_cast<char>(c - 'A' + 'a');
+        } else {
+            name += c;
+        }
+    }
+    return Name(name);
+}
+
+consteval auto is_positional(std::meta::info member) -> bool {
+    return reflect::annotation_count<Positional>(member) != 0;
+}
+
+consteval auto is_commands(std::meta::info member) -> bool {
+    return reflect::annotation_count<Commands>(member) != 0;
+}
+
+// The struct's flags, positional fields, and commands field (a null
+// reflection without one).
+template <typename Options>
+inline constexpr auto flag_members = [] {
+    constexpr auto fields = reflect::members<Options>();
+    std::vector<std::meta::info> found;
+    for (const auto field : fields) {
+        if (!is_positional(field) && !is_commands(field)) {
+            found.push_back(field);
+        }
+    }
+    return std::define_static_array(found);
+}();
+
+template <typename Options>
+inline constexpr auto positional_members = [] {
+    constexpr auto fields = reflect::members<Options>();
+    std::vector<std::meta::info> found;
+    for (const auto field : fields) {
+        if (is_positional(field)) {
+            found.push_back(field);
+        }
+    }
+    return std::define_static_array(found);
+}();
+
+template <typename Options>
+inline constexpr auto commands_member = [] {
+    for (const auto field : reflect::members<Options>()) {
+        if (is_commands(field)) {
+            return field;
+        }
+    }
+    return std::meta::info{};
+}();
+
+// The command types of a commands field of type `type`.
+consteval auto command_types(std::meta::info type) -> std::vector<std::meta::info> {
+    auto variant = std::meta::remove_cvref(type);
+    if (is_optional(variant)) {
+        variant = std::meta::template_arguments_of(variant)[0];
+    }
+    if (!is_variant(variant)) {
+        return {};
+    }
+    return std::meta::template_arguments_of(variant);
+}
+
+template <typename Options>
+inline constexpr auto commands_of = [] {
+    if constexpr (commands_member<Options> == std::meta::info{}) {
+        return std::define_static_array(std::vector<std::meta::info>{});
+    } else {
+        return std::define_static_array(
+            command_types(std::meta::type_of(commands_member<Options>))
+        );
+    }
+}();
+
+template <typename Options>
+inline constexpr auto command_names = [] {
+    std::array<Name, commands_of<Options>.size()> names;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        names[i] = command_name(commands_of<Options>[i]);
+    }
+    return names;
+}();
+
+template <typename Options>
+inline constexpr auto command_views = [] {
+    std::array<std::string_view, command_names<Options>.size()> views;
+    for (std::size_t i = 0; i < views.size(); ++i) {
+        views[i] = command_names<Options>[i].view();
+    }
+    return views;
+}();
+
 template <typename Options>
 inline constexpr auto long_names = [] {
-    constexpr auto fields = reflect::members<Options>();
+    constexpr auto fields = flag_members<Options>;
     std::array<Name, fields.size()> names;
     for (std::size_t i = 0; i < fields.size(); ++i) {
         names[i] = long_name(fields[i]);
@@ -240,7 +459,7 @@ inline constexpr auto long_names = [] {
 
 template <typename Options>
 inline constexpr auto specs = [] {
-    constexpr auto fields = reflect::members<Options>();
+    constexpr auto fields = flag_members<Options>;
     std::array<Spec, fields.size()> result;
     for (std::size_t i = 0; i < fields.size(); ++i) {
         const auto short_name = reflect::annotation<ShortName>(fields[i]);
@@ -253,36 +472,108 @@ inline constexpr auto specs = [] {
     return result;
 }();
 
+// An enum's names as `a|b|c`, or as `a, b or c`.
+consteval auto enum_names(std::meta::info type, bool for_help) -> std::string {
+    const auto enumerators = std::meta::enumerators_of(std::meta::dealias(type));
+    std::string names;
+    for (std::size_t i = 0; i < enumerators.size(); ++i) {
+        if (i != 0) {
+            names += for_help ? "|" : i + 1 == enumerators.size() ? " or " : ", ";
+        }
+        names += std::meta::identifier_of(enumerators[i]);
+    }
+    return names;
+}
+
+// The value type of a flag or positional field: T for std::optional<T>.
+consteval auto value_type(std::meta::info member) -> std::meta::info {
+    return std::meta::template_arguments_of(std::meta::remove_cvref(std::meta::type_of(member)))[0];
+}
+
+// What --help calls the member's value, without the angle brackets.
+consteval auto value_name_of(std::meta::info member) -> reflect::FixedString<256> {
+    if (const auto named = reflect::annotation<ValueName>(member)) {
+        return named->text;
+    }
+    const auto value = value_type(member);
+    if (parse_with_of(member) == std::meta::info{} && std::meta::is_enum_type(value)) {
+        return reflect::FixedString<256>(enum_names(value, true));
+    }
+    return reflect::FixedString<256>(long_name(member).view());
+}
+
 } // namespace mired::cli
 
 export namespace mired::cli {
 
-// Problems with an options struct, or an empty string if there are none.
-// parse and help_text check this with a static_assert, so the message
-// becomes the compile error.
+// Problems with an options struct or command, or an empty string if there
+// are none. parse and help_text check this with a static_assert, so the
+// message becomes the compile error.
 template <typename Options>
 consteval auto check_options() -> std::string {
     if (!std::meta::is_class_type(^^Options)) {
         return "options must be a struct";
     }
+    const auto struct_name = std::string(std::meta::identifier_of(^^Options));
     if (reflect::annotation_count<About>(^^Options) > 1) {
-        return std::string(std::meta::identifier_of(^^Options)) + " has more than one cli::about";
+        return struct_name + " has more than one cli::about";
     }
     std::string short_names;
+    std::size_t positional_fields = 0;
+    std::size_t commands_fields = 0;
     for (const auto member : reflect::members<Options>()) {
         const auto name = std::string(std::meta::identifier_of(member));
         const auto type = std::meta::remove_cvref(std::meta::type_of(member));
         const auto with = parse_with_annotations(member);
+
+        if (is_commands(member)) {
+            ++commands_fields;
+            if (reflect::annotation_count<Commands>(member) > 1
+                || reflect::annotation_count<Help>(member) != 0
+                || reflect::annotation_count<ShortName>(member) != 0
+                || reflect::annotation_count<ValueName>(member) != 0 || is_positional(member)
+                || !with.empty())
+            {
+                return name + ": cli::commands takes no other annotation";
+            }
+            const auto command_list = command_types(type);
+            if (command_list.empty()) {
+                return name
+                       + ": cli::commands goes on a std::variant of command structs, or a "
+                         "std::optional of one";
+            }
+            for (const auto command : command_list) {
+                if (!std::meta::is_class_type(command)) {
+                    return name + ": each command must be a struct";
+                }
+            }
+            continue;
+        }
+
+        if (reflect::annotation_count<Exclusive>(member) != 0) {
+            return name + ": cli::exclusive goes only with cli::commands";
+        }
         if (reflect::annotation_count<Help>(member) != 1) {
             return name + " needs exactly one cli::help";
         }
         if (reflect::annotation_count<ShortName>(member) > 1
-            || reflect::annotation_count<ValueName>(member) > 1 || with.size() > 1)
+            || reflect::annotation_count<ValueName>(member) > 1 || with.size() > 1
+            || reflect::annotation_count<Positional>(member) > 1)
         {
             return name + " repeats an annotation";
         }
         if (name == "help" || name == "version") {
             return name + " is a built-in flag";
+        }
+
+        if (is_positional(member)) {
+            ++positional_fields;
+            if (!is_optional(type)) {
+                return name + ": a positional field must be a std::optional";
+            }
+            if (reflect::annotation_count<ShortName>(member) != 0) {
+                return name + " is positional, so it takes no short name";
+            }
         }
 
         if (type == ^^bool) {
@@ -294,8 +585,13 @@ consteval auto check_options() -> std::string {
             if (with.empty()) {
                 if (!is_builtin(value)) {
                     return name
-                           + " needs cli::parse_with: its value isn't an integer, a string or a "
-                             "duration";
+                           + " needs cli::parse_with: its value isn't an integer, a string, a "
+                             "duration or an enum";
+                }
+                if (std::meta::is_enum_type(value)
+                    && std::meta::enumerators_of(std::meta::dealias(value)).empty())
+                {
+                    return name + ": its enum has no enumerators to name";
                 }
             } else {
                 const auto arguments = std::meta::template_arguments_of(
@@ -316,8 +612,8 @@ consteval auto check_options() -> std::string {
                 }
                 if (!is_builtin(std::meta::remove_cvref(arguments[1]))) {
                     return name
-                           + ": cli::parse_with's function must take an integer, a string or a "
-                             "duration";
+                           + ": cli::parse_with's function must take an integer, a string, a "
+                             "duration or an enum";
                 }
             }
         } else {
@@ -326,10 +622,9 @@ consteval auto check_options() -> std::string {
 
         if (const auto short_name = reflect::annotation<ShortName>(member)) {
             const char c = short_name->name;
-            const bool alphanumeric =
-                ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9');
-            if (!alphanumeric) {
-                return name + ": a short name must be a letter or a digit";
+            const bool letter = ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z');
+            if (!letter) {
+                return name + ": a short name must be a letter";
             }
             if (c == 'h' || c == 'V') {
                 return name + ": -" + c + " is a built-in flag";
@@ -339,6 +634,12 @@ consteval auto check_options() -> std::string {
             }
             short_names += c;
         }
+    }
+    if (commands_fields > 1) {
+        return struct_name + " has more than one cli::commands";
+    }
+    if (commands_fields != 0 && positional_fields != 0) {
+        return struct_name + " has both commands and positional fields";
     }
     return {};
 }
@@ -354,6 +655,21 @@ auto parse_value(std::string_view text) -> err::Result<T> {
         return std::string(text);
     } else if constexpr (std::same_as<T, std::chrono::milliseconds>) {
         return parse_duration(text);
+    } else if constexpr (std::is_enum_v<T>) {
+        static constexpr auto enumerators =
+            std::define_static_array(std::meta::enumerators_of(^^T));
+        std::optional<T> found;
+        template for (constexpr auto enumerator : enumerators) {
+            static constexpr auto name = Name(std::meta::identifier_of(enumerator));
+            if (text == name.view()) {
+                found = [:enumerator:];
+            }
+        }
+        if (!found) {
+            static constexpr auto choices = reflect::FixedString<256>(enum_names(^^T, false));
+            return err::fail(ExpectedChoice{.choices = std::string(choices.view())});
+        }
+        return *found;
     } else {
         T value{};
         const auto end = text.data() + text.size();
@@ -371,64 +687,214 @@ auto parse_value(std::string_view text) -> err::Result<T> {
     }
 }
 
+// Stores `value`, given to `flag` (as typed, or as `<value-name>`), in the
+// member `Member` of `options`.
+template <std::meta::info Member, typename Options>
+auto store(Options& options, std::string_view flag, std::string_view value) -> err::Result<void> {
+    using Field = std::remove_cvref_t<typename[:std::meta::type_of(Member):]>;
+    if constexpr (std::same_as<Field, bool>) {
+        options.[:Member:] = true;
+        return {};
+    } else {
+        using Value = typename Field::value_type;
+        constexpr auto with = parse_with_of(Member);
+        err::Result<Value> parsed = [&] {
+            if constexpr (with == std::meta::info{}) {
+                return parse_value<Value>(value);
+            } else {
+                constexpr auto parser =
+                    std::meta::extract<typename[:std::meta::type_of(with):]>(with);
+                using Argument = std::remove_cvref_t<
+                    typename std::remove_cvref_t<decltype(parser)>::argument_type>;
+                return parse_value<Argument>(value).and_then(parser.function);
+            }
+        }();
+        if (!parsed) {
+            const auto invalid =
+                err::context(InvalidValue{.flag = std::string(flag), .value = std::string(value)});
+            return std::unexpected(invalid(std::move(parsed).error()));
+        }
+        options.[:Member:] = std::move(*parsed);
+        return {};
+    }
+}
+
+// The parameters go unused for a struct without flags: the loop expands to
+// nothing.
 template <typename Options>
 auto assign(
-    void* opaque,
-    std::size_t index,
-    std::string_view flag,
-    std::string_view value
+    [[maybe_unused]] void* opaque,
+    [[maybe_unused]] std::size_t index,
+    [[maybe_unused]] std::string_view flag,
+    [[maybe_unused]] std::string_view value
 ) -> err::Result<void> {
-    auto& options = *static_cast<Options*>(opaque);
+    [[maybe_unused]] auto& options = *static_cast<Options*>(opaque);
     err::Result<void> result;
-    std::size_t field = 0;
-    template for (constexpr auto member : reflect::members<Options>()) {
+    [[maybe_unused]] std::size_t field = 0;
+    template for (constexpr auto member : flag_members<Options>) {
         if (field++ == index) {
-            using Field = std::remove_cvref_t<typename[:std::meta::type_of(member):]>;
-            if constexpr (std::same_as<Field, bool>) {
-                options.[:member:] = true;
-            } else {
-                using Value = typename Field::value_type;
-                constexpr auto with = parse_with_of(member);
-                err::Result<Value> parsed = [&] {
-                    if constexpr (with == std::meta::info{}) {
-                        return parse_value<Value>(value);
-                    } else {
-                        constexpr auto parser =
-                            std::meta::extract<typename[:std::meta::type_of(with):]>(with);
-                        using Argument = std::remove_cvref_t<
-                            typename std::remove_cvref_t<decltype(parser)>::argument_type>;
-                        return parse_value<Argument>(value).and_then(parser.function);
-                    }
-                }();
-                if (parsed) {
-                    options.[:member:] = std::move(*parsed);
-                } else {
-                    const auto invalid = err::context(
-                        InvalidValue{.flag = std::string(flag), .value = std::string(value)}
-                    );
-                    result = std::unexpected(invalid(std::move(parsed).error()));
-                }
-            }
+            result = store<member>(options, flag, value);
         }
     }
     return result;
+}
+
+// As assign, for positional fields.
+template <typename Options>
+auto assign_positional(
+    [[maybe_unused]] void* opaque,
+    [[maybe_unused]] std::size_t index,
+    [[maybe_unused]] std::string_view value
+) -> err::Result<void> {
+    [[maybe_unused]] auto& options = *static_cast<Options*>(opaque);
+    err::Result<void> result;
+    [[maybe_unused]] std::size_t field = 0;
+    template for (constexpr auto member : positional_members<Options>) {
+        if (field++ == index) {
+            static constexpr auto name = value_name_of(member);
+            result = store<member>(options, std::format("<{}>", name.view()), value);
+        }
+    }
+    return result;
+}
+
+template <typename Options>
+auto usage_of(std::string_view command) -> std::string {
+    auto usage = std::format("Usage: {} [options]", command);
+    template for (constexpr auto member : positional_members<Options>) {
+        static constexpr auto name = value_name_of(member);
+        usage += std::format(" [<{}>]", name.view());
+    }
+    if constexpr (commands_member<Options> != std::meta::info{}) {
+        usage += is_optional(std::meta::type_of(commands_member<Options>)) ? " [<command>]"
+                                                                           : " <command>";
+    }
+    return usage;
+}
+
+template <typename Options>
+auto help_of(std::string_view command) -> std::string {
+    std::vector<Row> arguments;
+    template for (constexpr auto member : positional_members<Options>) {
+        static constexpr auto name = value_name_of(member);
+        static constexpr auto help = *reflect::annotation<Help>(member);
+        arguments.push_back({.flags = std::format("<{}>", name.view()), .help = help.text.view()});
+    }
+    std::vector<Row> command_rows;
+    template for (constexpr auto type : commands_of<Options>) {
+        static constexpr auto name = command_name(type);
+        static constexpr auto about = reflect::annotation<About>(type);
+        std::string_view text;
+        if constexpr (about) {
+            static constexpr auto stored = *about;
+            text = stored.text.view();
+            if (text.ends_with('.')) {
+                text.remove_suffix(1);
+            }
+        }
+        command_rows.push_back({.flags = std::string(name.view()), .help = text});
+    }
+    std::vector<Row> options;
+    template for (constexpr auto member : flag_members<Options>) {
+        constexpr auto short_name = reflect::annotation<ShortName>(member);
+        static constexpr auto help = *reflect::annotation<Help>(member);
+        static constexpr auto name = long_name(member);
+        std::string flags = short_name ? std::format("-{}, ", short_name->name) : "    ";
+        flags += std::format("--{}", name.view());
+        if constexpr (std::meta::remove_cvref(std::meta::type_of(member)) != ^^bool) {
+            static constexpr auto value = value_name_of(member);
+            flags += std::format(" <{}>", value.view());
+        }
+        options.push_back({.flags = std::move(flags), .help = help.text.view()});
+    }
+    constexpr auto about = reflect::annotation<About>(^^Options);
+    std::string_view text;
+    if constexpr (about) {
+        static constexpr auto stored = *about;
+        text = stored.text.view();
+    }
+    return render_help(text, usage_of<Options>(command), arguments, command_rows, options);
+}
+
+template <typename Options>
+auto level_of(Options& options) -> Level;
+
+// Never called for a struct without commands, whose parameters go unused.
+template <typename Options>
+auto enter(
+    [[maybe_unused]] void* opaque,
+    [[maybe_unused]] std::size_t index,
+    [[maybe_unused]] std::span<const std::string_view> rest,
+    [[maybe_unused]] Report& report
+) -> err::Result<Action> {
+    if constexpr (commands_member<Options> == std::meta::info{}) {
+        return Action::run;
+    } else {
+        auto& options = *static_cast<Options*>(opaque);
+        constexpr auto field = commands_member<Options>;
+        err::Result<Action> result = Action::run;
+        std::size_t at = 0;
+        template for (constexpr auto type : commands_of<Options>) {
+            if (at++ == index) {
+                using Command = typename[:type:];
+                auto& command = [&] -> Command& {
+                    if constexpr (is_optional(std::meta::type_of(field))) {
+                        return options.[:field:].emplace().template emplace<Command>();
+                    } else {
+                        return options.[:field:].template emplace<Command>();
+                    }
+                }();
+                result = scan(rest, level_of(command), report);
+            }
+        }
+        return result;
+    }
+}
+
+template <typename Options>
+auto level_of(Options& options) -> Level {
+    static_assert(check_options<Options>().empty(), check_options<Options>());
+    bool required = false;
+    bool without_flags = false;
+    if constexpr (commands_member<Options> != std::meta::info{}) {
+        required = !is_optional(std::meta::type_of(commands_member<Options>));
+        without_flags = reflect::annotation_count<Exclusive>(commands_member<Options>) != 0;
+    }
+    return {
+        .specs = specs<Options>,
+        .positionals = positional_members<Options>.size(),
+        .commands = command_views<Options>,
+        .command_required = required,
+        .exclusive = without_flags,
+        .options = &options,
+        .assign = &assign<Options>,
+        .assign_positional = &assign_positional<Options>,
+        .enter = &enter<Options>,
+        .help = &help_of<Options>,
+        .usage = &usage_of<Options>,
+    };
 }
 
 } // namespace mired::cli
 
 export namespace mired::cli {
 
-// Reads `args`, the arguments after the program's name.
+// Reads `args`, the arguments after the program's name, `program`, which
+// --help and errors use. Fails with Misuse.
 template <typename Options>
-auto parse(std::span<const std::string_view> args) -> err::Result<Parsed<Options>> {
+auto parse(
+    std::string_view program,
+    std::span<const std::string_view> args
+) -> err::Result<Parsed<Options>> {
     static_assert(check_options<Options>().empty(), check_options<Options>());
     Parsed<Options> parsed;
-    auto action =
-        scan(args, specs<Options>, {.options = &parsed.options, .call = &assign<Options>});
+    Report report{.command = std::string(program)};
+    auto action = scan(args, level_of(parsed.options), report);
     if (!action) {
         return std::unexpected(std::move(action).error());
     }
     parsed.action = *action;
+    parsed.help = std::move(report.help);
     return parsed;
 }
 
@@ -436,31 +902,7 @@ auto parse(std::span<const std::string_view> args) -> err::Result<Parsed<Options
 template <typename Options>
 auto help_text(std::string_view program) -> std::string {
     static_assert(check_options<Options>().empty(), check_options<Options>());
-    std::vector<Row> rows;
-    template for (constexpr auto member : reflect::members<Options>()) {
-        constexpr auto short_name = reflect::annotation<ShortName>(member);
-        constexpr auto value_name = reflect::annotation<ValueName>(member);
-        static constexpr auto help = *reflect::annotation<Help>(member);
-        static constexpr auto name = long_name(member);
-        std::string flags = short_name ? std::format("-{}, ", short_name->name) : "    ";
-        flags += std::format("--{}", name.view());
-        if constexpr (std::meta::remove_cvref(std::meta::type_of(member)) != ^^bool) {
-            if constexpr (value_name) {
-                static constexpr auto value = *value_name;
-                flags += std::format(" <{}>", value.text.view());
-            } else {
-                flags += std::format(" <{}>", name.view());
-            }
-        }
-        rows.push_back({.flags = std::move(flags), .help = help.text.view()});
-    }
-    constexpr auto about = reflect::annotation<About>(^^Options);
-    if constexpr (about) {
-        static constexpr auto text = *about;
-        return render_help(text.text.view(), program, rows);
-    } else {
-        return render_help({}, program, rows);
-    }
+    return help_of<Options>(program);
 }
 
 } // namespace mired::cli
