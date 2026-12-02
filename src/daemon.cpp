@@ -71,6 +71,13 @@ public:
         return {};
     }
 
+    auto toggle_identity(std::int32_t duration_ms) -> err::Result<bool> override {
+        if (auto applied = apply_identity(!look_.identity, duration_ms); !applied) {
+            return std::unexpected(std::move(applied).error());
+        }
+        return look_.identity;
+    }
+
     auto adjust_temperature(
         std::int32_t delta,
         std::int32_t duration_ms

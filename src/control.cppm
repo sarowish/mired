@@ -57,6 +57,14 @@ public:
     [[=dbus::method]]
     virtual auto apply_identity(bool identity, std::int32_t duration_ms) -> err::Result<void> = 0;
 
+    // Turns Identity off if it's on and on if it's off, over `duration_ms`
+    // as for ApplyTemperature, and returns its new value. In one call, two
+    // clients toggling at once can't both read the same value and set the
+    // same one, as reading Identity and then writing it would let them.
+    [[=dbus::method,
+      =dbus::returns("identity")]]
+    virtual auto toggle_identity(std::int32_t duration_ms) -> err::Result<bool> = 0;
+
     // Moves the requested temperature by `delta` kelvins, as far as the
     // supported range allows, turns Identity off, and returns the new
     // temperature. The duration is as for ApplyTemperature. Adjusting the

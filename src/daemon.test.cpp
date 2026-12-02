@@ -593,6 +593,18 @@ auto adjust(
     co_return kelvin;
 }
 
+auto toggle_identity(test::BusDaemon& bus, std::int32_t duration_ms) -> event::Task<bool> {
+    auto message = control_call(bus, control::bus_name, "ToggleIdentity");
+    EXPECT_GE(sd_bus_message_append(message.get(), "i", duration_ms), 0);
+    auto reply = co_await event::into_result(dbus::call(std::move(message)));
+    if (!reply) {
+        co_yield ex::with_error(std::move(reply).error());
+    }
+    int identity = 0;
+    EXPECT_GT(sd_bus_message_read(reply->get(), "b", &identity), 0);
+    co_return identity != 0;
+}
+
 auto apply_temperature(
     test::BusDaemon& bus,
     std::uint32_t kelvin,
@@ -675,6 +687,24 @@ TEST(Daemon, AdjustTemperatureStopsAtTheSupportedRange) {
     EXPECT_EQ(answers, (std::vector<std::uint32_t>{1000, 25'000, 25'000}));
 }
 
+auto toggle_twice(World& world, std::vector<bool>& answers) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    answers.push_back(co_await toggle_identity(world.buses[0], 0));
+    answers.push_back(std::get<bool>(co_await get(world.buses[0], "Identity")));
+    answers.push_back(co_await toggle_identity(world.buses[0], 0));
+    answers.push_back(std::get<bool>(co_await get(world.buses[0], "Identity")));
+}
+
+TEST(Daemon, ToggleIdentityFlipsItAndReturnsTheNewValue) {
+    World world;
+    std::vector<bool> answers;
+    const auto outcome =
+        world.run({.temperature = color::Temperature(3400)}, toggle_twice(world, answers));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    // From off: on, then off again, each answer the value it left.
+    EXPECT_EQ(answers, (std::vector{true, true, false, false}));
+}
+
 auto turn_identity_on(World& world, int& controls, test::Value& temperature) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     co_await set(world.buses[0], "Identity", true);
@@ -737,32 +767,43 @@ TEST(Daemon, AnOutOfRangeTemperatureIsRefused) {
 auto apply_with_duration(
     World& world,
     std::int32_t duration_ms,
-    std::optional<err::Error>& refusal,
-    test::Value& temperature
+    std::vector<err::Error>& refusals,
+    test::Value& temperature,
+    test::Value& identity
 ) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     auto applied =
         co_await event::into_result(apply_temperature(world.buses[0], 4000, duration_ms));
     if (!applied) {
-        refusal = std::move(applied).error();
+        refusals.push_back(std::move(applied).error());
+    }
+    auto toggled = co_await event::into_result(toggle_identity(world.buses[0], duration_ms));
+    if (!toggled) {
+        refusals.push_back(std::move(toggled).error());
     }
     temperature = co_await get(world.buses[0], "Temperature");
+    identity = co_await get(world.buses[0], "Identity");
 }
 
 TEST(Daemon, DurationsBelowMinus1AreRefused) {
     World world;
-    std::optional<err::Error> refusal;
+    std::vector<err::Error> refusals;
     test::Value temperature;
+    test::Value identity;
     const auto outcome = world.run(
         {.temperature = color::Temperature(3400)},
-        apply_with_duration(world, -2, refusal, temperature)
+        apply_with_duration(world, -2, refusals, temperature, identity)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
-    ASSERT_TRUE(refusal.has_value());
-    const auto* failed = refusal->as<dbus::CallFailed>();
-    ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
-    EXPECT_EQ(failed->error, "io.github.sarowish.Mired1.Error.InvalidDuration");
+    ASSERT_EQ(refusals.size(), 2u);
+    for (const auto& refusal : refusals) {
+        const auto* failed = refusal.as<dbus::CallFailed>();
+        ASSERT_NE(failed, nullptr) << std::format("{}", refusal);
+        EXPECT_EQ(failed->error, "io.github.sarowish.Mired1.Error.InvalidDuration");
+    }
+    // Neither changed anything.
     EXPECT_EQ(temperature, test::Value(std::uint32_t{3400}));
+    EXPECT_EQ(identity, test::Value(false));
 }
 
 auto apply_at_once_then_settle(World& world) -> event::Task<> {
