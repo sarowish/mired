@@ -98,18 +98,19 @@ auto needs_quotes(std::string_view value) -> bool {
 constexpr std::string_view reset = "\x1b[0m";
 constexpr std::string_view dim = "\x1b[2m";
 
+// Levels that want attention are bold.
 auto level_colour(Level level) -> std::string_view {
     switch (level) {
     case Level::error:
-        return "\x1b[31m";
+        return "\x1b[1;31m";
     case Level::warning:
-        return "\x1b[33m";
+        return "\x1b[1;33m";
     case Level::notice:
-        return "\x1b[1m";
+        return "\x1b[1;36m";
     case Level::info:
         return "\x1b[32m";
     case Level::debug:
-        return dim;
+        return "\x1b[34m";
     }
     std::unreachable();
 }

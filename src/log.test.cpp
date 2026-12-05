@@ -218,10 +218,10 @@ TEST(Render, ColourOutputColoursTheLevelAndDimsTheRest) {
         {.output = log::Output::colour},
         istanbul
     );
-    // ECMA-48 SGR: 2 dim, 31 red, 0 reset.
+    // ECMA-48 SGR: 2 dim, 1;31 bold red, 0 reset.
     EXPECT_EQ(
         line,
-        "\x1b[2m2026-11-26T14:02:07.433+03:00\x1b[0m \x1b[31mERROR\x1b[0m backend: failed "
+        "\x1b[2m2026-11-26T14:02:07.433+03:00\x1b[0m \x1b[1;31mERROR\x1b[0m backend: failed "
         "\x1b[2moutput=\x1b[0mDP-1\n"
     );
 }
