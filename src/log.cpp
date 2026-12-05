@@ -1,6 +1,5 @@
 module;
 
-#include <errno.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -8,6 +7,7 @@ module;
 module mired.log;
 
 import std;
+import mired.io;
 
 namespace mired::log {
 
@@ -44,20 +44,6 @@ auto now() -> Timestamp {
         return {time, std::chrono::seconds(0)};
     }
     return {time, std::chrono::seconds(local.tm_gmtoff)};
-}
-
-auto write_all(int fd, std::string_view text) -> void {
-    while (!text.empty()) {
-        const auto written = write(fd, text.data(), text.size());
-        if (written < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            // Nowhere left to report it.
-            return;
-        }
-        text.remove_prefix(static_cast<std::size_t>(written));
-    }
 }
 
 auto is_stream(int fd, std::string_view journal_stream) -> bool {
@@ -206,7 +192,7 @@ auto emit(
         return;
     }
     const Style style{.output = state.output, .locations = detailed};
-    write_all(STDERR_FILENO, render(record, style, now()));
+    io::print_error(render(record, style, now()));
 }
 
 auto init(Level threshold) -> void {
