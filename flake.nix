@@ -1,18 +1,56 @@
 {
   description = "mired: colour temperature daemon for Wayland compositors";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    # The package's copy of beman.execution, which xmake would otherwise
+    # clone. Keep the commit the same as in xmake.lua, which refuses any
+    # other.
+    beman-execution = {
+      url = "github:bemanproject/execution/29d5e13492ac3d7a3a8e39976e227cc264da4bdd";
+      flake = false;
+    };
+  };
 
   outputs =
-    { nixpkgs, ... }:
+    {
+      self,
+      nixpkgs,
+      beman-execution,
+    }:
     let
       systems = [
         "x86_64-linux"
         "aarch64-linux"
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
+
+      # GCC 16.2 or later (xmake.lua checks), for the package and the
+      # development shell alike. Pinned rather than nixpkgs' default, so a
+      # nixpkgs update doesn't change the compiler.
+      stdenvOf = pkgs: pkgs.gcc16Stdenv;
     in
     {
+      packages = forAllSystems (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          mired = pkgs.callPackage ./nix/package.nix {
+            stdenv = stdenvOf pkgs;
+            inherit beman-execution;
+            revision = self.rev or self.dirtyRev or null;
+          };
+          default = self.packages.${system}.mired;
+        }
+      );
+
+      checks = forAllSystems (system: {
+        inherit (self.packages.${system}) mired;
+      });
+
       devShells = forAllSystems (
         system:
         let
@@ -27,7 +65,12 @@
           '';
         in
         {
-          default = (pkgs.mkShell.override { stdenv = pkgs.gcc16Stdenv; }) {
+          default = (pkgs.mkShell.override { stdenv = stdenvOf pkgs; }) {
+            # What the package builds and tests with: xmake, pkg-config,
+            # wayland-scanner, libwayland, libsystemd, GoogleTest and
+            # dbus-daemon (which tests start as a private bus).
+            inputsFrom = [ self.packages.${system}.mired ];
+
             # xmake.lua owns hardening (`-fhardened` in release builds), so
             # builds inside and outside this shell use the same flags. Nix's
             # fortify flags would also warn at -O0, which --werror rejects.
@@ -42,9 +85,6 @@
             '';
 
             nativeBuildInputs = with pkgs; [
-              xmake
-              pkg-config
-              wayland-scanner
               git
 
               clang-format # the let binding above, not pkgs.clang-format
@@ -53,17 +93,14 @@
 
               gdb
 
-              # dbus-daemon, which tests start as a private bus.
-              dbus
+              # systemd-analyze and systemd-run, which `xmake verify` uses
+              # to check the systemd unit.
+              (lib.getBin systemd)
             ];
 
+            # The other sd-bus providers, so each can be built against
+            # (xmake's `sd-bus-provider` option).
             buildInputs = with pkgs; [
-              gtest
-              wayland
-
-              # sd-bus, from any of these (xmake's `sd-bus-provider` option);
-              # all three so each can be built against.
-              systemd
               elogind
               basu
             ];

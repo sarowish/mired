@@ -580,9 +580,12 @@ task("fmt", function()
         end
 
         local lua = path.join(projectdir, "xmake.lua")
-        local nix = path.join(projectdir, "flake.nix")
+        local nix = table.join(
+            path.join(projectdir, "flake.nix"),
+            os.files(path.join(projectdir, "nix", "**.nix"))
+        )
         os.execv("stylua", check and { "--check", lua } or { lua })
-        os.execv("nixfmt", check and { "--check", nix } or { nix })
+        os.execv("nixfmt", check and table.join("--check", nix) or nix)
     end)
 end)
 
@@ -595,14 +598,47 @@ task("verify", function()
     set_category("plugin")
     set_menu({
         usage = "xmake verify",
-        description = "Check formatting, build and test every mode with warnings as errors, and check the systemd unit.",
+        description = "Check formatting, evaluate the flake, build and test every mode with warnings as errors, and check the systemd unit.",
         options = {},
     })
     on_run(function()
+        import("lib.detect.find_program")
+
         local projectdir = os.projectdir()
         local xmake = os.programfile()
 
         os.execv(xmake, { "fmt", "--check" }, { curdir = projectdir })
+
+        -- The flake evaluates for every system, which catches mistakes in
+        -- the Nix files, and in what they read from this file, without
+        -- building anything. Only in a git checkout: Nix would otherwise
+        -- copy the whole directory, build output included, into the store.
+        local nix = find_program("nix")
+        local inside_work_tree = try({
+            function()
+                return os.iorunv(
+                    "git",
+                    { "rev-parse", "--is-inside-work-tree" },
+                    { curdir = projectdir }
+                )
+            end,
+        })
+        local in_git_checkout = inside_work_tree and inside_work_tree:trim() == "true"
+        if not nix then
+            cprint("${yellow}skipped:${clear} evaluating the flake, without nix")
+        elseif not in_git_checkout then
+            cprint("${yellow}skipped:${clear} evaluating the flake, outside a git checkout")
+        else
+            os.execv(nix, {
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "flake",
+                "check",
+                "--no-build",
+                "--all-systems",
+                "--no-update-lock-file",
+            }, { curdir = projectdir })
+        end
 
         local opts = {}
         for _, mode in ipairs({ "debug", "release" }) do
@@ -624,7 +660,6 @@ task("verify", function()
         end
 
         -- The systemd unit, as the release build installs it.
-        import("lib.detect.find_program")
         local installdir = path.join(projectdir, "build", "verify", "install")
         os.tryrm(installdir)
         os.execv(xmake, { "install", "--yes", "--installdir=" .. installdir }, opts.release)

@@ -1,5 +1,22 @@
 {
   "nodes": {
+    "beman-execution": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795422166,
+        "narHash": "sha256-uJZVIvKdrICmKk5d1iC3o4eqTPGA1UhwZPB9ksW7UgY=",
+        "owner": "bemanproject",
+        "repo": "execution",
+        "rev": "29d5e13492ac3d7a3a8e39976e227cc264da4bdd",
+        "type": "github"
+      },
+      "original": {
+        "owner": "bemanproject",
+        "repo": "execution",
+        "rev": "29d5e13492ac3d7a3a8e39976e227cc264da4bdd",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1795234589,
@@ -18,6 +35,7 @@
     },
     "root": {
       "inputs": {
+        "beman-execution": "beman-execution",
         "nixpkgs": "nixpkgs"
       }
     }
