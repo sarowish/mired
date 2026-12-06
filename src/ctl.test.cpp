@@ -487,9 +487,7 @@ auto come_and_go(
 
 TEST(Watch, FollowsTheLookAsItChangesAndAsMiredComesAndGoes) {
     auto private_bus = test::PrivateBus::start();
-    if (!private_bus) {
-        GTEST_SKIP() << private_bus.error();
-    }
+    ASSERT_TRUE(private_bus.has_value()) << private_bus.error();
     auto loop = make_loop();
     auto bus = dbus::Bus::connect(private_bus->address());
     ASSERT_TRUE(bus.has_value()) << std::format("{}", bus.error());
@@ -546,9 +544,7 @@ auto pass_through(
 
 TEST(Watch, PassesOverOwnersThatLeftBeforeItsReading) {
     auto private_bus = test::PrivateBus::start();
-    if (!private_bus) {
-        GTEST_SKIP() << private_bus.error();
-    }
+    ASSERT_TRUE(private_bus.has_value()) << private_bus.error();
     auto loop = make_loop();
     auto bus = dbus::Bus::connect(private_bus->address());
     auto first = dbus::Bus::connect(private_bus->address());
@@ -621,9 +617,7 @@ auto leave_unanswered(
 
 TEST(Watch, AsksAgainWhenMiredLeavesBeforeAnswering) {
     auto private_bus = test::PrivateBus::start();
-    if (!private_bus) {
-        GTEST_SKIP() << private_bus.error();
-    }
+    ASSERT_TRUE(private_bus.has_value()) << private_bus.error();
     auto loop = make_loop();
     auto bus = dbus::Bus::connect(private_bus->address());
     auto connected = dbus::Bus::connect(private_bus->address());
@@ -673,9 +667,7 @@ auto come_after_first(
 
 TEST(Watch, EndsWhenItCantPrint) {
     auto private_bus = test::PrivateBus::start();
-    if (!private_bus) {
-        GTEST_SKIP() << private_bus.error();
-    }
+    ASSERT_TRUE(private_bus.has_value()) << private_bus.error();
     auto loop = make_loop();
     auto bus = dbus::Bus::connect(private_bus->address());
     auto mired_bus = dbus::Bus::connect(private_bus->address());

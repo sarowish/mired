@@ -3,9 +3,7 @@
 // directory, and stops when it goes.
 //
 //     auto bus = test::PrivateBus::start();
-//     if (!bus) {
-//         GTEST_SKIP() << bus.error();
-//     }
+//     ASSERT_TRUE(bus.has_value()) << bus.error();
 //     auto client = dbus::Bus::connect(bus->address());
 export module mired.test.private_bus;
 

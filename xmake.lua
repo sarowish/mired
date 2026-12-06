@@ -700,6 +700,13 @@ task("verify", function()
                 Restart = true,
                 RestartPreventExitStatus = true,
             }
+            -- The tests start dbus-daemon from $PATH. The run would otherwise
+            -- get the user manager's PATH, which may have none, so it gets
+            -- the dbus-daemon the run above used.
+            local dbus_daemon = find_program("dbus-daemon")
+            if not dbus_daemon then
+                raise("the tests need dbus-daemon, and there's none on PATH")
+            end
             local args = {
                 "--user",
                 "--wait",
@@ -707,6 +714,7 @@ task("verify", function()
                 "--quiet",
                 "--property=WorkingDirectory=" .. projectdir,
                 "--setenv=ASAN_OPTIONS=detect_leaks=0",
+                "--setenv=PATH=" .. path.directory(dbus_daemon),
             }
             local section
             for line in io.readfile(unit):gmatch("([^\n]*)\n") do
