@@ -47,9 +47,13 @@
         }
       );
 
-      checks = forAllSystems (system: {
-        inherit (self.packages.${system}) mired;
-      });
+      checks = forAllSystems (
+        system:
+        import ./nix/checks.nix {
+          inherit (nixpkgs) lib;
+          inherit (self.packages.${system}) mired;
+        }
+      );
 
       devShells = forAllSystems (
         system:

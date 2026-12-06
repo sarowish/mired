@@ -292,7 +292,22 @@ Outside Nix, `xmake test` additionally requires GoogleTest (`gtest_main`), `wayl
 
 `clangd` does not work on this codebase yet because it lacks C++26 reflection and contracts support (the dev shell omits `clangd` intentionally).
 
-`mired` is written in C++26 using modules, reflection, contracts, and `beman.execution` for `std::execution`. Modules and co-located `*.test.cpp` tests live in `src/`, test fakes and helpers in `tests/`, service templates in `dist/`, the Nix package in `nix/`, and vendored protocol and colour data in `third_party/`.
+`mired` is written in C++26 using modules, reflection, contracts, and `beman.execution` for `std::execution`. Modules and co-located `*.test.cpp` tests live in `src/`, test fakes and helpers in `tests/`, service templates in `dist/`, the Nix package and checks in `nix/`, and vendored protocol and colour data in `third_party/`.
+
+### Flake checks
+
+[nix/checks.nix](nix/checks.nix) defines flake checks for `x86_64-linux` and `aarch64-linux`:
+
+- `mired` — release build with `-Werror`, tests, and version check
+- `debug-libsystemd`, `debug-libelogind`, `debug-basu` — debug builds with AddressSanitizer, UndefinedBehaviorSanitizer, `-Werror`, and tests, each with only its own sd-bus provider in the build environment
+
+To run or reproduce a check locally:
+
+- `nix build -L .#checks.<system>.<name>` — build a single check
+- `nix develop .#checks.<system>.<name>` — open that check's exact build environment (for example, with only `basu`) to build and debug by hand
+- `nix flake check -L` — build every check for your system (slow, since each check is a cold build)
+
+`xmake verify` builds only the sd-bus provider it detects (`libsystemd` in the dev shell). Before pushing changes to D-Bus, session, `ctl`, or daemon code — or to `xmake.lua` or `flake.lock` — build the `debug-libelogind` and `debug-basu` checks.
 
 ## Licence
 

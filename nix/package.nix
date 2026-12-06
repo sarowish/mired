@@ -20,6 +20,12 @@
   beman-execution,
   # Where sd-bus comes from, as in xmake's `--sd-bus-provider`.
   sdBusProvider ? "libsystemd",
+  # xmake's build mode: "release", or "debug" for sanitizers and no
+  # optimization.
+  buildMode ? "release",
+  # Whether compiler warnings fail the build (xmake's `--werror`). Off by
+  # default, so a newer compiler's warnings don't break the package.
+  werror ? false,
   # The source's git revision, for `mired --version`; "-dirty" at the end
   # marks uncommitted changes.
   revision ? null,
@@ -29,6 +35,11 @@ assert lib.assertOneOf "sdBusProvider" sdBusProvider [
   "libsystemd"
   "libelogind"
   "basu"
+];
+
+assert lib.assertOneOf "buildMode" buildMode [
+  "release"
+  "debug"
 ];
 
 let
@@ -60,7 +71,13 @@ let
   '';
 in
 stdenv.mkDerivation {
-  pname = "mired";
+  # Builds other than the default release one name themselves, so their
+  # build logs can be told apart: debug builds by mode and provider,
+  # release builds by provider unless it's libsystemd.
+  pname =
+    "mired"
+    + lib.optionalString (buildMode != "release") "-${buildMode}"
+    + lib.optionalString (buildMode != "release" || sdBusProvider != "libsystemd") "-${sdBusProvider}";
   version = baseVersion + revisionSuffix;
 
   src = lib.fileset.toSource {
@@ -78,8 +95,9 @@ stdenv.mkDerivation {
   strictDeps = true;
   enableParallelBuilding = true;
 
-  # xmake.lua owns hardening (`-fhardened` in release builds), so this
-  # package is built with the same flags as any other release build.
+  # xmake.lua owns the build flags (`-fhardened` in release builds,
+  # sanitizers in debug builds), so this package is built with the same
+  # flags as any other xmake build in its mode.
   hardeningDisable = [ "all" ];
 
   nativeBuildInputs = [
@@ -134,8 +152,8 @@ stdenv.mkDerivation {
     export XMAKE_GLOBALDIR="$TMPDIR/xmake-global"
     xmake global --network=private
     if [[ -n "''${doCheck-}" ]]; then tests=y; else tests=n; fi
-    xmake config --yes --mode=release --ccache=n \
-      --sd-bus-provider=${sdBusProvider} --tests=$tests
+    xmake config --yes --mode=${buildMode} --ccache=n \
+      --sd-bus-provider=${sdBusProvider} --tests=$tests${lib.optionalString werror " --werror=y"}
 
     runHook postConfigure
   '';
