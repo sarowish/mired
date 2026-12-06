@@ -298,7 +298,7 @@ Outside Nix, `xmake test` additionally requires GoogleTest (`gtest_main`), `wayl
 
 [nix/checks.nix](nix/checks.nix) defines flake checks for `x86_64-linux` and `aarch64-linux`:
 
-- `mired` — release build with `-Werror`, tests, and version check
+- `mired` — release build with `-Werror`, tests, version check, and `systemd-analyze --user verify` on the installed user unit
 - `debug-libsystemd`, `debug-libelogind`, `debug-basu` — debug builds with AddressSanitizer, UndefinedBehaviorSanitizer, `-Werror`, and tests, each with only its own sd-bus provider in the build environment
 - `formatting` — `xmake fmt --check`
 
