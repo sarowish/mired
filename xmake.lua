@@ -13,6 +13,12 @@ option("werror", function()
     set_description("Treat compiler warnings as errors (used by `xmake verify`)")
 end)
 
+option("tests", function()
+    set_default(true)
+    set_showmenu(true)
+    set_description("Build the tests (`xmake test`), which need GoogleTest and wayland-server")
+end)
+
 -- mired needs GCC 16.2 or later: it is the only compiler with C++26
 -- reflection and contracts.
 rule("mired.toolchain", function()
@@ -83,9 +89,12 @@ end
 -- so xmake fetches it at a pinned commit. Its modules are compiled as part
 -- of our targets, with our flags. xmake-requires.lock records what was
 -- resolved.
-add_requires("pkgconfig::gtest_main", { system = true })
 add_requires("pkgconfig::wayland-client", { system = true })
-add_requires("pkgconfig::wayland-server", { system = true })
+-- Only the tests use these: wayland-server for their fake compositor.
+-- Without the tests they're optional rather than left out, so the lockfile
+-- stays the same whichever way the project is configured.
+add_requires("pkgconfig::gtest_main", { system = true, optional = not has_config("tests") })
+add_requires("pkgconfig::wayland-server", { system = true, optional = not has_config("tests") })
 
 -- sd-bus, for D-Bus, comes with libsystemd, with elogind (for systems
 -- without systemd) or as basu (on its own); as with sway, the builder picks.
@@ -366,9 +375,11 @@ target("mired", function()
     end)
 end)
 
--- Unit tests live next to their module as `src/<name>.test.cpp`.
+-- Unit tests live next to their module as `src/<name>.test.cpp`. Left out
+-- with `--tests=n`.
 target("mired-test", function()
     set_kind("binary")
+    set_enabled(has_config("tests"))
     set_default(false)
     add_deps("mired-lib")
     add_files("src/**.test.cpp")
