@@ -107,12 +107,47 @@ set_policy("package.requires_lock", true)
 
 -- C++26 std::execution (P2300) and its task (P3552), until libstdc++ has
 -- them.
+--
+-- xmake clones it at the commit below. A build without network access,
+-- such as Nix's, can hand it a copy of that commit's source instead:
+-- $MIRED_BEMAN_EXECUTION_SOURCE names the directory, and
+-- $MIRED_BEMAN_EXECUTION_REVISION the commit it holds, which must be the
+-- one below. They're read only when xmake installs the package, not when
+-- it's already installed.
 package("beman-execution", function()
     set_kind("library", { moduleonly = true })
     set_homepage("https://github.com/bemanproject/execution")
     set_license("Apache-2.0 WITH LLVM-exception")
     add_urls("https://github.com/bemanproject/execution.git")
     add_versions("2026.11.23", "29d5e13492ac3d7a3a8e39976e227cc264da4bdd")
+    local source = os.getenv("MIRED_BEMAN_EXECUTION_SOURCE")
+    if source and source ~= "" then
+        on_download(function(package, opt)
+            local directory = os.getenv("MIRED_BEMAN_EXECUTION_SOURCE")
+            local revision = os.getenv("MIRED_BEMAN_EXECUTION_REVISION")
+            local pinned = package:revision(opt.url_alias)
+            if not revision or revision == "" then
+                raise(
+                    "MIRED_BEMAN_EXECUTION_SOURCE needs MIRED_BEMAN_EXECUTION_REVISION, "
+                        .. "the commit of that source"
+                )
+            end
+            if revision ~= pinned then
+                raise(
+                    "MIRED_BEMAN_EXECUTION_SOURCE holds beman.execution %s, but xmake.lua pins %s",
+                    revision,
+                    pinned
+                )
+            end
+            if not os.isdir(directory) then
+                raise("MIRED_BEMAN_EXECUTION_SOURCE isn't a directory: %s", directory)
+            end
+            -- A source directory left by an earlier attempt would get the
+            -- copy as a subdirectory.
+            os.tryrm(opt.sourcedir)
+            os.cp(directory, opt.sourcedir)
+        end)
+    end
     on_install(function(package)
         io.writefile(
             "xmake.lua",
