@@ -712,6 +712,9 @@ task("verify", function()
                 "--wait",
                 "--pipe",
                 "--quiet",
+                -- As `xmake test` limits a run, so a hang fails instead of
+                -- stalling.
+                "--property=RuntimeMaxSec=60",
                 "--property=WorkingDirectory=" .. projectdir,
                 "--setenv=ASAN_OPTIONS=detect_leaks=0",
                 "--setenv=PATH=" .. path.directory(dbus_daemon),
