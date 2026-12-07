@@ -26,6 +26,10 @@
   # Whether compiler warnings fail the build (xmake's `--werror`). Off by
   # default, so a newer compiler's warnings don't break the package.
   werror ? false,
+  # Whether to keep the test binary, in the `installedTests` output, for
+  # running the tests elsewhere, such as in a NixOS VM. Needs the check
+  # phase (`doCheck`), which builds it.
+  installTests ? false,
   # The source's git revision, for `mired --version`; "-dirty" at the end
   # marks uncommitted changes.
   revision ? null,
@@ -92,6 +96,10 @@ stdenv.mkDerivation {
     ];
   };
 
+  # The `installedTests` name and the libexec/installed-tests/mired
+  # directory follow other nixpkgs packages that keep their tests.
+  outputs = [ "out" ] ++ lib.optional installTests "installedTests";
+
   strictDeps = true;
   enableParallelBuilding = true;
 
@@ -145,13 +153,22 @@ stdenv.mkDerivation {
   # in its global directory, by default under $HOME, which the sandbox has
   # no write access to. With the network private, xmake doesn't fetch its
   # package index. The tests are left out of the configuration when stdenv
-  # turns checks off, as it does for cross builds.
+  # turns checks off, as it does for cross builds; installTests then fails
+  # here, before anything is built.
   configurePhase = ''
     runHook preConfigure
 
     export XMAKE_GLOBALDIR="$TMPDIR/xmake-global"
     xmake global --network=private
     if [[ -n "''${doCheck-}" ]]; then tests=y; else tests=n; fi
+  ''
+  + lib.optionalString installTests ''
+    if [[ $tests == n ]]; then
+      echo "nix/package.nix: installTests needs doCheck: the check phase builds the test binary" >&2
+      exit 1
+    fi
+  ''
+  + ''
     xmake config --yes --mode=${buildMode} --ccache=n \
       --sd-bus-provider=${sdBusProvider} --tests=$tests${lib.optionalString werror " --werror=y"}
 
@@ -184,6 +201,12 @@ stdenv.mkDerivation {
     runHook preInstall
 
     xmake install -v --installdir=$out
+  ''
+  + lib.optionalString installTests ''
+    install -D -m 755 -t "$installedTests/libexec/installed-tests/mired" \
+      build/*/*/${buildMode}/mired-test
+  ''
+  + ''
 
     runHook postInstall
   '';

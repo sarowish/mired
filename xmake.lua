@@ -387,7 +387,8 @@ target("mired-test", function()
     add_files("tests/*.cppm", "tests/*.cpp")
     -- For `#include "dbus/sd-bus.h"` from tests/.
     add_includedirs("src")
-    -- For tests that read the service files' templates.
+    -- For tests that read the service files' templates. $MIRED_DIST_DIR
+    -- overrides it when the tests run away from this tree.
     add_defines('MIRED_DIST_DIR="$(projectdir)/dist"')
     add_packages("pkgconfig::gtest_main", "pkgconfig::wayland-server")
     -- A test that never finishes fails the run instead of stalling it.

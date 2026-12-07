@@ -501,7 +501,16 @@ TEST(Daemon, FailsWithStatus1WhenTheCompositorRejectsARequest) {
 // The D-Bus activation file is named after the bus name, as the bus
 // expects, and starts mired for that name.
 TEST(Daemon, TheActivationFileIsForItsBusName) {
-    std::ifstream file(std::format("{}/{}.service.in", MIRED_DIST_DIR, control::bus_name));
+    // $MIRED_DIST_DIR, when set, stands in for the source tree's dist/,
+    // for a test binary run away from where it was built.
+    const char* dist = std::getenv("MIRED_DIST_DIR");
+    std::ifstream file(
+        std::format(
+            "{}/{}.service.in",
+            dist != nullptr && *dist != '\0' ? dist : MIRED_DIST_DIR,
+            control::bus_name
+        )
+    );
     ASSERT_TRUE(file.is_open());
     std::optional<std::string> name;
     for (std::string line; std::getline(file, line);) {

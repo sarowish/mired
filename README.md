@@ -301,12 +301,13 @@ Outside Nix, `xmake test` additionally requires GoogleTest (`gtest_main`), `wayl
 - `mired` — release build with `-Werror`, tests, version check, and `systemd-analyze --user verify` on the installed user unit
 - `debug-libsystemd`, `debug-libelogind`, `debug-basu` — debug builds with AddressSanitizer, UndefinedBehaviorSanitizer, `-Werror`, and tests, each with only its own sd-bus provider in the build environment
 - `formatting` — `xmake fmt --check`
+- `sandbox` *(`x86_64-linux` only)* — NixOS VM running the release tests under the user unit's sandboxing settings (requires KVM)
 
 To run or reproduce a check locally:
 
 - `nix build -L .#checks.<system>.<name>` — build a single check
 - `nix develop .#checks.<system>.<name>` — open that check's exact build environment (for example, with only `basu`) to build and debug by hand
-- `nix flake check -L` — build every check for your system (slow, since each check is a cold build)
+- `nix flake check -L` — build every check for your system (slow, since each check is a cold build; requires KVM on `x86_64-linux` for `sandbox`)
 
 `xmake verify` builds only the sd-bus provider it detects (`libsystemd` in the dev shell). Before pushing changes to D-Bus, session, `ctl`, or daemon code — or to `xmake.lua` or `flake.lock` — build the `debug-libelogind` and `debug-basu` checks.
 
