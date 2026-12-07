@@ -1,4 +1,4 @@
-# The flake's checks for one system: what `nix flake check` builds.
+# The flake's checks for one system: what `nix flake check` and CI build.
 # flake.nix calls this with the system's nixpkgs, its `mired` package, and
 # the clang-format the development shell has.
 {
@@ -70,6 +70,8 @@ let
   # Only x86_64-linux has the sandbox check. `xmake verify` runs
   # `nix flake check --all-systems`, which evaluates the checks of every
   # system, and the VM test adds a couple of seconds to that per system.
+  # CI couldn't build it on aarch64 anyway: GitHub's arm64 runners don't
+  # expose KVM.
   hasSandbox = pkgs.stdenv.hostPlatform.isx86_64;
 
   # The release package as users build it, but with warnings as errors and

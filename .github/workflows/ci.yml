@@ -1,0 +1,99 @@
+# Builds every check in the flake, each in its own job, on every system that
+# has it, but a check listed in ONE_SYSTEM below only on that system. The
+# checks themselves live in nix/checks.nix; this file only decides where
+# they run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a pull request cancels the run it supersedes. Every push to
+# main gets a group of its own, so none of them is cancelled or skipped:
+# GitHub keeps only the newest pending run of a group.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# With `shell: bash`, GitHub runs steps with `-o pipefail`, which its
+# default shell lacks, so a failing command in a pipeline fails the step.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  evaluate:
+    name: Evaluate the flake
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      checks: ${{ steps.list.outputs.checks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+
+      # Every system's outputs, including the development shells, which no
+      # build job uses.
+      - name: Evaluate every system
+        run: nix flake check --no-build --all-systems --no-update-lock-file
+
+      # One matrix entry per check and system, with the runner for the
+      # system, except that a check in ONE_SYSTEM is built on its system
+      # alone. A system without a runner, or a check in ONE_SYSTEM that its
+      # system doesn't have, fails here.
+      - name: List the checks
+        id: list
+        run: |
+          checks=$(
+            nix eval --json --no-update-lock-file .#checks \
+              --apply 'builtins.mapAttrs (system: checks: builtins.attrNames checks)' |
+              jq --compact-output --argjson runners "$RUNNERS" --argjson one "$ONE_SYSTEM" '
+                . as $checks
+                | ($one | to_entries[]
+                   | select(.key as $check | $checks[.value] // [] | index($check) | not)
+                   | error("\(.value) has no check \(.key)"))
+                , [to_entries[] | .key as $system | .value[]
+                   | select(($one[.] // $system) == $system)
+                   | {system: $system, check: .,
+                      runner: ($runners[$system] // error("no runner for \($system)"))}]'
+          )
+          echo "checks=$checks" >> "$GITHUB_OUTPUT"
+        env:
+          RUNNERS: '{"x86_64-linux": "ubuntu-24.04", "aarch64-linux": "ubuntu-24.04-arm"}'
+          # Checks whose result is the same on every system, so building
+          # them on more than one would only repeat it.
+          ONE_SYSTEM: '{"formatting": "x86_64-linux"}'
+
+  # Jobs share no store, so a check that depends on another, as `sandbox`
+  # does on `mired`, builds it again in its own job.
+  build:
+    name: ${{ matrix.check }} (${{ matrix.system }})
+    needs: evaluate
+    runs-on: ${{ matrix.runner }}
+    # Longer than the VM test's own 10-minute limit (nix/sandbox-test.nix),
+    # so a hang there ends with the test's report instead of the job being
+    # cancelled.
+    timeout-minutes: 45
+    strategy:
+      # Each check reports on its own: one failing doesn't cancel the rest.
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.evaluate.outputs.checks) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # It also opens /dev/kvm where the runner has it, which Nix then
+      # offers as the `kvm` feature the VM test needs.
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - name: Build
+        run: nix build --print-build-logs --no-link --no-update-lock-file ".#checks.$SYSTEM.$CHECK"
+        env:
+          SYSTEM: ${{ matrix.system }}
+          CHECK: ${{ matrix.check }}

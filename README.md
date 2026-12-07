@@ -309,7 +309,7 @@ To run or reproduce a check locally:
 - `nix develop .#checks.<system>.<name>` — open that check's exact build environment (for example, with only `basu`) to build and debug by hand
 - `nix flake check -L` — build every check for your system (slow, since each check is a cold build; requires KVM on `x86_64-linux` for `sandbox`)
 
-`xmake verify` builds only the sd-bus provider it detects (`libsystemd` in the dev shell). Before pushing changes to D-Bus, session, `ctl`, or daemon code — or to `xmake.lua` or `flake.lock` — build the `debug-libelogind` and `debug-basu` checks.
+`xmake verify` builds only the sd-bus provider it detects (`libsystemd` in the dev shell). CI ([GitHub Actions](.github/workflows/ci.yml)) builds each check on every system that has it, for each push to `main` and each pull request. The exception is `formatting`, whose result is the same on every system: CI builds it on `x86_64-linux` alone.
 
 ## Licence
 
