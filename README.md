@@ -300,6 +300,7 @@ Outside Nix, `xmake test` additionally requires GoogleTest (`gtest_main`), `wayl
 
 - `mired` — release build with `-Werror`, tests, and version check
 - `debug-libsystemd`, `debug-libelogind`, `debug-basu` — debug builds with AddressSanitizer, UndefinedBehaviorSanitizer, `-Werror`, and tests, each with only its own sd-bus provider in the build environment
+- `formatting` — `xmake fmt --check`
 
 To run or reproduce a check locally:
 

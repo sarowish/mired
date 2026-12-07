@@ -30,6 +30,17 @@
       # development shell alike. Pinned rather than nixpkgs' default, so a
       # nixpkgs update doesn't change the compiler.
       stdenvOf = pkgs: pkgs.gcc16Stdenv;
+
+      # Only clang-format from clang-tools 23, for the development shell and
+      # the formatting check alike. The package also ships clangd, which
+      # editors would start, and clangd can't read this project: it doesn't
+      # support C++26 reflection or contracts.
+      clangFormatOf =
+        pkgs:
+        pkgs.runCommand "clang-format-${pkgs.llvmPackages_23.clang-tools.version}" { } ''
+          mkdir -p $out/bin
+          ln -s ${pkgs.llvmPackages_23.clang-tools}/bin/clang-format $out/bin/clang-format
+        '';
     in
     {
       packages = forAllSystems (
@@ -50,8 +61,9 @@
       checks = forAllSystems (
         system:
         import ./nix/checks.nix {
-          inherit (nixpkgs) lib;
+          pkgs = nixpkgs.legacyPackages.${system};
           inherit (self.packages.${system}) mired;
+          clang-format = clangFormatOf nixpkgs.legacyPackages.${system};
         }
       );
 
@@ -59,14 +71,6 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-
-          # Only clang-format from clang-tools. The package also ships clangd,
-          # which editors would start, and clangd can't read this project:
-          # it doesn't support C++26 reflection or contracts.
-          clang-format = pkgs.runCommand "clang-format-${pkgs.llvmPackages_23.clang-tools.version}" { } ''
-            mkdir -p $out/bin
-            ln -s ${pkgs.llvmPackages_23.clang-tools}/bin/clang-format $out/bin/clang-format
-          '';
         in
         {
           default = (pkgs.mkShell.override { stdenv = stdenvOf pkgs; }) {
@@ -91,7 +95,7 @@
             nativeBuildInputs = with pkgs; [
               git
 
-              clang-format # the let binding above, not pkgs.clang-format
+              (clangFormatOf pkgs)
               stylua
               nixfmt
 
