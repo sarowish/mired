@@ -37,6 +37,7 @@ ReaderGone {};
 class FakeMired final : public control::Interface {
 public:
     std::uint32_t kelvin = 4000;
+    std::uint32_t percent = 100;
     bool off = false;
     std::vector<std::string> changes;
 
@@ -90,6 +91,34 @@ public:
         kelvin = static_cast<std::uint32_t>(static_cast<std::int32_t>(kelvin) + delta);
         off = false;
         return kelvin;
+    }
+
+    auto brightness() const -> std::uint32_t override {
+        return percent;
+    }
+
+    auto set_brightness(std::uint32_t value) -> err::Result<void> override {
+        return apply_brightness(value, -1);
+    }
+
+    auto apply_brightness(
+        std::uint32_t value,
+        std::int32_t duration_ms
+    ) -> err::Result<void> override {
+        changes.push_back(std::format("ApplyBrightness {} {}", value, duration_ms));
+        percent = value;
+        off = false;
+        return {};
+    }
+
+    auto adjust_brightness(
+        std::int32_t delta,
+        std::int32_t duration_ms
+    ) -> err::Result<std::uint32_t> override {
+        changes.push_back(std::format("AdjustBrightness {} {}", delta, duration_ms));
+        percent = static_cast<std::uint32_t>(static_cast<std::int32_t>(percent) + delta);
+        off = false;
+        return percent;
     }
 };
 
@@ -212,6 +241,9 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             {"temperature", "3000"},
             {"temperature", "+500", "--transition", "0"},
             {"temperature", "-500"},
+            {"brightness"},
+            {"brightness", "70"},
+            {"brightness", "-10", "--transition", "0"},
             {"filter"},
             {"filter", "off", "--transition", "2s"},
             {"filter", "toggle"},
@@ -231,12 +263,15 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             "3000\n",
             "3500\n",
             "3000\n",
+            "100\n",
+            "70\n",
+            "60\n",
             "on\n",
             "off\n",
             "on\n",
             "on\n",
-            "filter       on\ntemperature  3000 K\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":3000}\n",
+            "filter       on\ntemperature  3000 K\nbrightness   60 %\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":60}\n",
         })
     );
     // -1 is mired's default duration.
@@ -246,6 +281,8 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             "ApplyTemperature 3000 -1",
             "AdjustTemperature 500 0",
             "AdjustTemperature -500 -1",
+            "ApplyBrightness 70 -1",
+            "AdjustBrightness -10 0",
             "ApplyIdentity true 2000",
             "ToggleIdentity -1",
             "ApplyIdentity false -1",
@@ -260,6 +297,8 @@ TEST(Ctl, ChangesMayStartMiredButReadsDont) {
         {
             {"temperature"},
             {"temperature", "3000"},
+            {"brightness"},
+            {"brightness", "+10"},
             {"filter"},
             {"filter", "toggle"},
             {"status"},
@@ -280,6 +319,8 @@ TEST(Ctl, ChangesMayStartMiredButReadsDont) {
         (std::vector<std::pair<std::string, bool>>{
             {"Get", false},
             {"ApplyTemperature", true},
+            {"Get", false},
+            {"AdjustBrightness", true},
             {"Get", false},
             {"ToggleIdentity", true},
             // One reading, so its values are from the same moment.
@@ -391,6 +432,7 @@ TEST(Check, RejectsATransitionWithoutAChange) {
     for (const auto& [args, command] :
         std::initializer_list<std::pair<Args, std::string_view>>{
             {{"temperature", "--transition", "2s"}, "temperature"},
+            {{"brightness", "--transition", "2s"}, "brightness"},
             {{"filter", "--transition", "2s"}, "filter"},
         })
     {
@@ -449,8 +491,9 @@ auto change_the_look(
     // Announced as the loop is about to wait.
     mired.kelvin = 3000;
     co_await until([&] { return lines.size() >= 3; });
-    // Two at once: one signal.
+    // Three at once: one signal.
     mired.kelvin = 5000;
+    mired.percent = 60;
     mired.off = true;
     co_await until([&] { return lines.size() >= 4; });
 }
@@ -507,12 +550,12 @@ TEST(Watch, FollowsTheLookAsItChangesAndAsMiredComesAndGoes) {
         lines,
         (std::vector<std::string>{
             "{\"running\":false,\"changed\":[\"running\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":4000,"
-            "\"changed\":[\"running\",\"filter\",\"temperature\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"changed\":[\"temperature\"]}"
-            "\n",
-            "{\"running\":true,\"filter\":false,\"temperature\":5000,"
-            "\"changed\":[\"filter\",\"temperature\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":4000,\"brightness\":100,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":100,"
+            "\"changed\":[\"temperature\"]}\n",
+            "{\"running\":true,\"filter\":false,\"temperature\":5000,\"brightness\":60,"
+            "\"changed\":[\"filter\",\"temperature\",\"brightness\"]}\n",
             "{\"running\":false,\"changed\":[\"running\"]}\n",
         })
     );
@@ -579,13 +622,13 @@ TEST(Watch, PassesOverOwnersThatLeftBeforeItsReading) {
         lines,
         (std::vector<std::string>{
             "{\"running\":false,\"changed\":[\"running\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":4000,"
-            "\"changed\":[\"running\",\"filter\",\"temperature\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":4000,\"brightness\":100,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\"]}\n",
             "{\"running\":false,\"changed\":[\"running\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":3000,"
-            "\"changed\":[\"running\",\"filter\",\"temperature\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":5000,\"changed\":[\"temperature\"]}"
-            "\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":100,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":5000,\"brightness\":100,"
+            "\"changed\":[\"temperature\"]}\n",
         })
     );
 }
@@ -699,18 +742,39 @@ TEST(Watch, EndsWhenItCantPrint) {
 }
 
 TEST(TemperatureChange, IsATemperatureOrASignedMove) {
-    EXPECT_EQ(ctl::parse_change("4000"), ctl::TemperatureChange(color::Temperature(4000)));
-    EXPECT_EQ(ctl::parse_change("+500"), ctl::TemperatureChange(ctl::By{.kelvin = 500}));
-    EXPECT_EQ(ctl::parse_change("-500"), ctl::TemperatureChange(ctl::By{.kelvin = -500}));
+    EXPECT_EQ(
+        ctl::parse_temperature_change("4000"),
+        ctl::TemperatureChange(color::Temperature(4000))
+    );
+    EXPECT_EQ(ctl::parse_temperature_change("+500"), ctl::TemperatureChange(ctl::By{.delta = 500}));
+    EXPECT_EQ(
+        ctl::parse_temperature_change("-500"),
+        ctl::TemperatureChange(ctl::By{.delta = -500})
+    );
     for (const auto* text : {"", "+", "-", "4000K", "++5", "-+5", " 4000", "warm", "99999999999"}) {
-        const auto parsed = ctl::parse_change(text);
+        const auto parsed = ctl::parse_temperature_change(text);
         ASSERT_FALSE(parsed.has_value()) << text;
-        EXPECT_TRUE(parsed.error().is<ctl::ExpectedChange>()) << text;
+        EXPECT_TRUE(parsed.error().is<ctl::ExpectedTemperatureChange>()) << text;
     }
     // Out of range, as the daemon's --temperature says.
-    const auto hot = ctl::parse_change("30000");
+    const auto hot = ctl::parse_temperature_change("30000");
     ASSERT_FALSE(hot.has_value());
     EXPECT_TRUE(hot.error().is<color::TemperatureOutOfRange>()) << std::format("{}", hot.error());
+}
+
+TEST(BrightnessChange, IsABrightnessOrASignedMove) {
+    EXPECT_EQ(ctl::parse_brightness_change("70"), ctl::BrightnessChange(color::Brightness(70)));
+    EXPECT_EQ(ctl::parse_brightness_change("+10"), ctl::BrightnessChange(ctl::By{.delta = 10}));
+    EXPECT_EQ(ctl::parse_brightness_change("-10"), ctl::BrightnessChange(ctl::By{.delta = -10}));
+    // Plain numbers: brightness is a percentage already.
+    for (const auto* text : {"70%", "-10%", "0.5"}) {
+        const auto parsed = ctl::parse_brightness_change(text);
+        ASSERT_FALSE(parsed.has_value()) << text;
+        EXPECT_TRUE(parsed.error().is<ctl::ExpectedBrightnessChange>()) << text;
+    }
+    const auto dark = ctl::parse_brightness_change("4");
+    ASSERT_FALSE(dark.has_value());
+    EXPECT_TRUE(dark.error().is<color::BrightnessOutOfRange>()) << std::format("{}", dark.error());
 }
 
 } // namespace

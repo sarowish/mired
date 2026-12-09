@@ -19,11 +19,18 @@ auto mired(const color::Temperature& temperature) -> double {
     return 1e6 / static_cast<double>(temperature.kelvin());
 }
 
-// What a look's colour is in a transition: identity as the display's own
-// white.
-auto temperature_of(const backend::Look& look) -> color::Temperature {
-    return look.identity ? color::Temperature(color::Temperature::identity_kelvin)
-                         : look.temperature;
+// How far apart two looks are, in steps: the largest move of any part over
+// its step, identity counting as the default look.
+auto steps_between(const backend::Look& a, const backend::Look& b, const Steps& steps) -> double {
+    const auto first = on_screen(a);
+    const auto second = on_screen(b);
+    const auto lightness = [](const color::Brightness& brightness) {
+        return static_cast<double>(brightness.percent());
+    };
+    return std::max(
+        std::abs(mired(first.temperature) - mired(second.temperature)) / steps.mired,
+        std::abs(lightness(first.brightness) - lightness(second.brightness)) / steps.lightness
+    );
 }
 
 struct OwnedFd {
@@ -57,39 +64,46 @@ auto Transition::at(Clock::time_point now) const -> backend::Look {
     }
     const auto elapsed = std::chrono::duration<double>(now - start_);
     const double t = std::clamp(elapsed / std::chrono::duration<double>(duration_), 0.0, 1.0);
+    const double eased = ease(t);
     return {
         .identity = false,
-        .temperature = color::mix(temperature_of(from_), temperature_of(to_), ease(t)),
+        .temperature = color::mix(from_.temperature, to_.temperature, eased),
+        .brightness = color::mix(from_.brightness, to_.brightness, eased),
     };
 }
 
-auto Transition::distance(const backend::Look& shown, Clock::time_point now) const -> double {
+auto Transition::distance(
+    const backend::Look& shown,
+    const Steps& steps,
+    Clock::time_point now
+) const -> double {
     const auto frame = at(now);
     if (frame.identity != shown.identity) {
         return std::numeric_limits<double>::infinity();
     }
-    return std::abs(mired(temperature_of(frame)) - mired(temperature_of(shown)));
+    return steps_between(frame, shown, steps);
 }
 
 auto Transition::worth_sending(
     const backend::Look& shown,
-    double step,
+    const Steps& steps,
     Clock::time_point from
 ) const -> Clock::time_point {
-    if (from >= ends() || distance(shown, from) >= step) {
+    if (from >= ends() || distance(shown, steps, from) >= 1) {
         return from;
     }
-    // The colour only moves away from `shown`, a frame of this transition
-    // or its start, so the distance grows with time: bisect for where it
-    // reaches `step`, or find it never does before the end.
+    // Each part of the look only moves away from `shown`, a frame of this
+    // transition or its start, so the largest of their distances grows with
+    // time: bisect for where it reaches a step, or find it never does before
+    // the end.
     auto before = from;
     auto after = ends() - std::chrono::milliseconds(1);
-    if (distance(shown, after) < step) {
+    if (distance(shown, steps, after) < 1) {
         return ends();
     }
     while (after - before > std::chrono::milliseconds(1)) {
         const auto middle = before + (after - before) / 2;
-        if (distance(shown, middle) >= step) {
+        if (distance(shown, steps, middle) >= 1) {
             after = middle;
         } else {
             before = middle;
@@ -100,7 +114,7 @@ auto Transition::worth_sending(
 
 auto Driver::due(Clock::time_point now) const -> Clock::time_point {
     const auto earliest = sent_ ? std::max(now, *sent_ + interval_) : now;
-    return transition_->worth_sending(shown_, step_, earliest);
+    return transition_->worth_sending(shown_, steps_, earliest);
 }
 
 auto Driver::request(backend::Look target, std::chrono::milliseconds duration) -> void {
@@ -120,10 +134,10 @@ auto Driver::move_to(const backend::Look& target, std::chrono::milliseconds dura
         wake();
         return;
     }
-    // A move of less than a step shows nothing on the way, only the jump at
+    // A move of at most a step shows nothing on the way, only the jump at
     // its end, so the wait would hold the outputs for nothing: as when
-    // giving them back from 6500 K.
-    if (std::abs(mired(temperature_of(target)) - mired(temperature_of(shown_))) < step_) {
+    // giving them back from the default look.
+    if (steps_between(target, shown_, steps_) <= 1) {
         duration = std::chrono::milliseconds(0);
     }
     const auto now = Clock::now();

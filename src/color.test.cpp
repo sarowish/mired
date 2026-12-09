@@ -8,7 +8,10 @@ namespace color = mired::color;
 
 namespace {
 
+using color::Brightness;
 using color::Temperature;
+
+constexpr Brightness full(Brightness::max_percent);
 
 auto distance(color::Xy a, color::Xy b) -> double {
     return std::hypot(a.x - b.x, a.y - b.y);
@@ -31,6 +34,28 @@ TEST(Temperature, FromKelvinAcceptsOnlyTheSupportedRange) {
         ASSERT_NE(error, nullptr);
         EXPECT_EQ(error->kelvin, kelvin);
     }
+}
+
+TEST(Brightness, FromPercentAcceptsOnlyTheSupportedRange) {
+    EXPECT_EQ(Brightness::from_percent(5).value().percent(), 5u);
+    EXPECT_EQ(Brightness::from_percent(100).value().percent(), 100u);
+    for (const std::uint32_t percent : {4u, 101u}) {
+        const auto result = Brightness::from_percent(percent);
+        ASSERT_FALSE(result.has_value());
+        const auto* error = result.error().as<color::BrightnessOutOfRange>();
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->percent, percent);
+    }
+}
+
+TEST(Luminance, InvertsCieLightness) {
+    // CIE 015:2018: L* = 116 (Y / Yn)^(1/3) − 16 down to L* 8, and below it
+    // a straight toe, L* = (29/3)³ Y / Yn, so L* 5 is 5 × 27/24389 =
+    // 0.0055353 where the cube would give 0.0059. Mid grey, L* 50, is
+    // (66/116)³ = 0.18419.
+    EXPECT_NEAR(color::luminance(Brightness(5)), 0.0055353, 1e-7);
+    EXPECT_NEAR(color::luminance(Brightness(50)), 0.18419, 1e-5);
+    EXPECT_EQ(color::luminance(full), 1.0);
 }
 
 TEST(Chromaticity, BlackBodyAt2856KIsCieIlluminantA) {
@@ -116,10 +141,28 @@ TEST(Mix, MovesEvenlyInMiredNotKelvin) {
     EXPECT_EQ(color::mix(at(2500), at(6500), 1), at(6500));
 }
 
+TEST(Mix, MovesEvenlyInLightness) {
+    EXPECT_EQ(color::mix(full, Brightness(50), 0.5), Brightness(75));
+    // A quarter of the way from 5 to 100: 28.75.
+    EXPECT_EQ(color::mix(Brightness(5), full, 0.25), Brightness(29));
+    EXPECT_EQ(color::mix(Brightness(5), full, 0), Brightness(5));
+    EXPECT_EQ(color::mix(Brightness(5), full, 1), full);
+}
+
+TEST(Ramp, BrightnessScalesTheWhitePointsLight) {
+    // Brightness 50 keeps 0.18419 of the light: red's top is
+    // 0.18419 ^ (1 / 2.2) × 65535 = 30373.83, green's (0.5 × 0.18419) ^
+    // (1 / 2.2) × 65535 = 22165.00, and blue's 16174.69.
+    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, Brightness(50), 2);
+    EXPECT_TRUE(std::ranges::equal(ramp.red(), std::array<std::uint16_t, 2>{0, 30'374}));
+    EXPECT_TRUE(std::ranges::equal(ramp.green(), std::array<std::uint16_t, 2>{0, 22'165}));
+    EXPECT_TRUE(std::ranges::equal(ramp.blue(), std::array<std::uint16_t, 2>{0, 16'175}));
+}
+
 TEST(Ramp, ChannelsAreLinesThroughTheEncodedWhitePoint) {
     // 0.5 ^ (1 / 2.2) × 65535 = 47823.51 and 0.25 ^ (1 / 2.2) × 65535 =
     // 34898.73; the middle entries are half of those, and 32767.5 rounds up.
-    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, 3);
+    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, 3);
     EXPECT_EQ(ramp.size(), 3u);
     EXPECT_TRUE(std::ranges::equal(ramp.red(), std::array<std::uint16_t, 3>{0, 32'768, 65'535}));
     EXPECT_TRUE(std::ranges::equal(ramp.green(), std::array<std::uint16_t, 3>{0, 23'912, 47'824}));
@@ -127,14 +170,14 @@ TEST(Ramp, ChannelsAreLinesThroughTheEncodedWhitePoint) {
 }
 
 TEST(Ramp, BytesAreRedThenGreenThenBlue) {
-    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, 3);
+    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, 3);
     const std::array<std::uint16_t, 9>
         expected{0, 32'768, 65'535, 0, 23'912, 47'824, 0, 17'449, 34'899};
     EXPECT_TRUE(std::ranges::equal(ramp.bytes(), std::as_bytes(std::span(expected))));
 }
 
 TEST(Ramp, SingleEntryIsTheEncodedWhitePoint) {
-    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, 1);
+    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, 1);
     EXPECT_TRUE(std::ranges::equal(ramp.red(), std::array<std::uint16_t, 1>{65'535}));
     EXPECT_TRUE(std::ranges::equal(ramp.green(), std::array<std::uint16_t, 1>{47'824}));
     EXPECT_TRUE(std::ranges::equal(ramp.blue(), std::array<std::uint16_t, 1>{34'899}));

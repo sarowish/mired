@@ -1,11 +1,12 @@
-// Colour temperatures to gamma ramps.
+// Colour temperatures and brightness to gamma ramps.
 //
 // chromaticity() gives the colour of a temperature: a black body's (the
 // Planckian locus) up to 4000 K, CIE daylight's (the daylight locus) from
 // 5000 K, and in between a mix of the two weighted by temperature, as
 // CIE 224:2017 builds its reference illuminants. white_point() expresses it
 // relative to the display's white, which is 6500 K, so 6500 K changes
-// nothing. ramp() turns a white point into gamma ramps for DisplayModel.
+// nothing. luminance() turns a brightness into a share of that white's
+// light, and ramp() turns both into gamma ramps for DisplayModel.
 export module mired.color;
 
 import std;
@@ -20,6 +21,13 @@ TemperatureOutOfRange {
     std::uint32_t max_kelvin;
 };
 
+struct [[=err::display("brightness {percent} is outside {min_percent} to {max_percent}")]]
+BrightnessOutOfRange {
+    std::uint32_t percent;
+    std::uint32_t min_percent;
+    std::uint32_t max_percent;
+};
+
 } // namespace mired::color
 
 namespace mired::color {
@@ -27,6 +35,11 @@ namespace mired::color {
 // Not constexpr, so calling it while constructing a Temperature at compile
 // time makes the construction fail, naming the problem.
 [[noreturn]] inline auto temperature_out_of_range() -> void {
+    std::abort();
+}
+
+// The same, for a Brightness.
+[[noreturn]] inline auto brightness_out_of_range() -> void {
     std::abort();
 }
 
@@ -67,6 +80,14 @@ public:
         return Temperature(Unchecked{}, kelvin);
     }
 
+    // `kelvin` if it's supported, or else the end of the range it's past.
+    static constexpr auto clamped(std::int64_t kelvin) -> Temperature {
+        return Temperature(
+            Unchecked{},
+            static_cast<std::uint32_t>(std::clamp<std::int64_t>(kelvin, min_kelvin, max_kelvin))
+        );
+    }
+
     constexpr auto kelvin() const -> std::uint32_t {
         return kelvin_;
     }
@@ -79,6 +100,59 @@ private:
     constexpr Temperature(Unchecked, std::uint32_t kelvin) : kelvin_(kelvin) {}
 
     std::uint32_t kelvin_;
+};
+
+// How light white looks, as a percentage of the full lightness of the
+// colour temperature's white, on the CIE 1976 L* scale: equal steps look
+// equally large anywhere on it. 100 leaves colours unchanged. The lowest,
+// 5, keeps 0.55% of the light: at 6500 K, white stays about five times as
+// light as a typical IPS panel's black (1000:1), so the screen can't go
+// dark by mistake.
+class Brightness {
+public:
+    static constexpr std::uint32_t min_percent = 5;
+    static constexpr std::uint32_t max_percent = 100;
+
+    // For brightnesses known at compile time: `Brightness(70)`.
+    consteval explicit Brightness(std::uint32_t percent) : percent_(percent) {
+        if (percent < min_percent || percent > max_percent) {
+            brightness_out_of_range();
+        }
+    }
+
+    static auto from_percent(std::uint32_t percent) -> err::Result<Brightness> {
+        if (percent < min_percent || percent > max_percent) {
+            return err::fail(
+                BrightnessOutOfRange{
+                    .percent = percent,
+                    .min_percent = min_percent,
+                    .max_percent = max_percent,
+                }
+            );
+        }
+        return Brightness(Unchecked{}, percent);
+    }
+
+    // `percent` if it's supported, or else the end of the range it's past.
+    static constexpr auto clamped(std::int64_t percent) -> Brightness {
+        return Brightness(
+            Unchecked{},
+            static_cast<std::uint32_t>(std::clamp<std::int64_t>(percent, min_percent, max_percent))
+        );
+    }
+
+    constexpr auto percent() const -> std::uint32_t {
+        return percent_;
+    }
+
+    constexpr auto operator==(const Brightness&) const -> bool = default;
+
+private:
+    struct Unchecked {};
+
+    constexpr Brightness(Unchecked, std::uint32_t percent) : percent_(percent) {}
+
+    std::uint32_t percent_;
 };
 
 // CIE 1931 chromaticity coordinates.
@@ -303,14 +377,31 @@ constexpr auto white_point(Temperature temperature) -> Rgb {
 // near 1000 K changes it about fifty times more than near 15000 K.
 auto mix(Temperature from, Temperature to, double t) -> Temperature pre(0 <= t && t <= 1);
 
+// The share of its light that white keeps at `brightness`: the relative
+// luminance whose CIE 1976 L* is the brightness, inverted with the exact
+// constants of CIE 015:2018 (a linear toe up to L* 8, a cube above).
+constexpr auto luminance(Brightness brightness) -> double {
+    const auto lightness = static_cast<double>(brightness.percent());
+    if (lightness <= 8) {
+        return lightness * 27 / 24'389;
+    }
+    const double root = (lightness + 16) / 116;
+    return root * root * root;
+}
+
+// The brightness `t` of the way from `from` to `to`, in whole percent.
+// It moves evenly in L*, the scale brightness is on.
+auto mix(Brightness from, Brightness to, double t) -> Brightness pre(0 <= t && t <= 1);
+
 class Ramp;
 
-// The ramp that shows `white` as the display's white on an output with
-// `size` entries per channel. Each channel is a straight line through the
-// encoded white point: DisplayModel's power law makes scaling linear light
-// by `white` the same as scaling encoded values by `white ^ (1 / gamma)`.
-// A single entry is the encoded white point itself.
-auto ramp(Rgb white, std::size_t size) -> Ramp pre(size >= 1);
+// The ramp that shows `white`, dimmed to `brightness`, as the display's
+// white on an output with `size` entries per channel. Each channel is a
+// straight line through the encoded white point: DisplayModel's power law
+// makes scaling linear light by `white` and luminance(brightness) the same
+// as scaling encoded values by their product ^ (1 / gamma). A single entry
+// is the encoded white point itself.
+auto ramp(Rgb white, Brightness brightness, std::size_t size) -> Ramp pre(size >= 1);
 
 // Gamma ramps for one output: `size` 16-bit entries per channel, red then
 // green then blue, as wlr-gamma-control-unstable-v1 takes them.
@@ -334,7 +425,7 @@ public:
     }
 
 private:
-    friend auto ramp(Rgb white, std::size_t size) -> Ramp;
+    friend auto ramp(Rgb white, Brightness brightness, std::size_t size) -> Ramp;
 
     explicit Ramp(std::size_t size) : values_(3 * size), size_(size) {}
 

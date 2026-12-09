@@ -17,9 +17,10 @@ import mired.event;
 
 export namespace mired::ctl {
 
-// A move of the temperature by this many kelvins.
+// A move by this many of the value's units: kelvins for the temperature,
+// L* for the brightness.
 struct By {
-    std::int32_t kelvin;
+    std::int32_t delta;
 
     auto operator==(const By&) const -> bool = default;
 };
@@ -27,12 +28,22 @@ struct By {
 // What `temperature` was given: a temperature to set, or a move.
 using TemperatureChange = std::variant<color::Temperature, By>;
 
+// What `brightness` was given: a brightness to set, or a move.
+using BrightnessChange = std::variant<color::Brightness, By>;
+
 struct [[=err::display("expected a temperature such as 4000, or a change such as +500 or -500")]]
-ExpectedChange {};
+ExpectedTemperatureChange {};
+
+struct [[=err::display("expected a brightness such as 70, or a change such as +10 or -10")]]
+ExpectedBrightnessChange {};
 
 // Reads `4000` as a temperature, failing as color::Temperature::from_kelvin
 // does if it's out of range, and `+500` or `-500` as a move.
-auto parse_change(std::string text) -> err::Result<TemperatureChange>;
+auto parse_temperature_change(std::string text) -> err::Result<TemperatureChange>;
+
+// Reads `70` as a brightness, failing as color::Brightness::from_percent
+// does if it's out of range, and `+10` or `-10` as a move.
+auto parse_brightness_change(std::string text) -> err::Result<BrightnessChange>;
 
 enum class Switch {
     on,
@@ -45,8 +56,23 @@ Temperature {
     [[=cli::positional,
       =cli::value_name("kelvin|+delta|-delta"),
       =cli::help("Set it, 1000 to 25000 K, or move it; either turns the filter on"),
-      =cli::parse_with(&parse_change)]]
+      =cli::parse_with(&parse_temperature_change)]]
     std::optional<TemperatureChange> value;
+
+    [[=cli::help("Take this long to change, such as 500ms or 1.5s, or 0 for at once"),
+      =cli::value_name("duration")]]
+    std::optional<std::chrono::milliseconds> transition;
+};
+
+struct [[=cli::about("Changes the brightness, or prints it.")]]
+Brightness {
+    [[=cli::positional,
+      =cli::value_name("percent|+delta|-delta"),
+      =cli::help(
+          "Set it as perceived lightness, 5 to 100, or move it; either turns the filter on"
+      ),
+      =cli::parse_with(&parse_brightness_change)]]
+    std::optional<BrightnessChange> value;
 
     [[=cli::help("Take this long to change, such as 500ms or 1.5s, or 0 for at once"),
       =cli::value_name("duration")]]
@@ -64,7 +90,7 @@ Filter {
     std::optional<std::chrono::milliseconds> transition;
 };
 
-struct [[=cli::about("Prints whether the filter is on, and the colour temperature.")]]
+struct [[=cli::about("Prints whether the filter is on, and the look.")]]
 Status {
     [[=cli::help("Print them as one line of JSON")]]
     bool json = false;
@@ -76,7 +102,7 @@ Watch {};
 struct [[=cli::about("Changes or reads the look of a running mired.")]]
 Ctl {
     [[=cli::commands]]
-    std::variant<Temperature, Filter, Status, Watch> command;
+    std::variant<Temperature, Brightness, Filter, Status, Watch> command;
 };
 
 // `command` was given --transition without a change to make, so it would
@@ -117,12 +143,13 @@ auto mired() -> dbus::Target;
 //
 // `watch` and `status --json` print the look as one line of JSON:
 //
-//     {"running":true,"filter":true,"temperature":4000,"changed":["temperature"]}
+//     {"running":true,"filter":true,"temperature":4000,"brightness":70,"changed":["temperature"]}
 //     {"running":false,"changed":["running"]}
 //
-// `filter` and `temperature` only while mired runs. `watch`'s lines name what
-// changed since the last, the first everything; `status --json`'s have no
-// `changed`, and say `{"running":false}` instead of failing.
+// `filter`, `temperature` and `brightness` only while mired runs. `watch`'s
+// lines name what changed since the last, the first everything;
+// `status --json`'s have no `changed`, and say `{"running":false}` instead
+// of failing.
 auto run(
     Ctl ctl,
     dbus::Bus& bus,

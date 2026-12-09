@@ -113,7 +113,9 @@ auto WlrGammaControl::apply(const Look& look) -> void {
         if (found != ramps.end()) {
             return *found;
         }
-        return ramps.emplace_back(color::ramp(color::white_point(look_.temperature), size));
+        return ramps.emplace_back(
+            color::ramp(color::white_point(look_.temperature), look_.brightness, size)
+        );
     };
     for (const auto& output : outputs_) {
         if (look_.identity) {
@@ -184,7 +186,10 @@ auto WlrGammaControl::OutputEvents::output_removed(wayland::Output& output) -> v
 auto WlrGammaControl::Output::Events::gamma_size(std::uint32_t size) -> void {
     output->size = size;
     const auto& look = output->backend->look_;
-    output->backend->upload(*output, color::ramp(color::white_point(look.temperature), size));
+    output->backend->upload(
+        *output,
+        color::ramp(color::white_point(look.temperature), look.brightness, size)
+    );
 }
 
 // Another client took the output's gamma control, or the compositor took

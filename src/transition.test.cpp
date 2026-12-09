@@ -19,8 +19,12 @@ namespace transition = mired::transition;
 using namespace std::chrono_literals;
 using transition::Clock;
 
-auto look(std::uint32_t kelvin) -> backend::Look {
-    return {.identity = false, .temperature = *color::Temperature::from_kelvin(kelvin)};
+auto look(std::uint32_t kelvin, std::uint32_t percent = 100) -> backend::Look {
+    return {
+        .identity = false,
+        .temperature = *color::Temperature::from_kelvin(kelvin),
+        .brightness = *color::Brightness::from_percent(percent),
+    };
 }
 
 auto kelvin(const backend::Look& look) -> std::uint32_t {
@@ -49,6 +53,16 @@ TEST(Transition, GoesFromItsStartToItsTargetEasedAndInMired) {
     EXPECT_EQ(moving.at(start + 2000ms), look(6500));
 }
 
+TEST(Transition, MixesBrightnessEasedAndInLightness) {
+    const auto start = Clock::now();
+    const transition::Transition dimming(look(6500, 100), look(6500, 50), start, 1000ms);
+    // 5/32 of the way from L* 100 to 50: 92.19.
+    EXPECT_EQ(dimming.at(start + 250ms), look(6500, 92));
+    // Halfway: 75.
+    EXPECT_EQ(dimming.at(start + 500ms), look(6500, 75));
+    EXPECT_EQ(dimming.at(start + 1000ms), look(6500, 50));
+}
+
 TEST(Transition, HoldsTheOutputsUntilItReachesIdentity) {
     const auto start = Clock::now();
     const transition::Transition leaving(backend::Look{}, look(3400), start, 1000ms);
@@ -73,19 +87,31 @@ TEST(Transition, IsWorthSendingOnceTheColourHasMovedAStep) {
     // reaches where t²(3 − 2t) = 0.40625: t = 0.43717, 437.2 ms in.
     // Rounding to whole kelvins and a millisecond's precision may add a
     // little.
-    const auto worth = moving.worth_sending(look(2500), 100, start);
+    const auto worth = moving.worth_sending(look(2500), {.mired = 100}, start);
     EXPECT_GE(worth, start + 437ms);
     EXPECT_LE(worth, start + 439ms);
     // Never before `from`.
-    EXPECT_EQ(moving.worth_sending(look(2500), 100, start + 500ms), start + 500ms);
+    EXPECT_EQ(moving.worth_sending(look(2500), {.mired = 100}, start + 500ms), start + 500ms);
+}
+
+TEST(Transition, IsWorthSendingOnceTheBrightnessHasMovedAStep) {
+    const auto start = Clock::now();
+    // The temperature stays put; only the brightness can make a frame.
+    const transition::Transition dimming(look(4000, 100), look(4000, 50), start, 1000ms);
+    // Frames are in whole L*, so the frame is 10 from 100 once the mix is
+    // below 90.5: 0.19 of the way, which smoothstep reaches where
+    // t²(3 − 2t) = 0.19: t = 0.27895, 279 ms in.
+    const auto worth = dimming.worth_sending(look(4000, 100), {.lightness = 10}, start);
+    EXPECT_GE(worth, start + 278ms);
+    EXPECT_LE(worth, start + 280ms);
 }
 
 TEST(Transition, IsWorthSendingAtTheEndIfItNeverMovesAStep) {
     const auto start = Clock::now();
     const transition::Transition nudge(look(6500), look(6400), start, 1000ms);
     // 2.4 mired in all.
-    EXPECT_EQ(nudge.worth_sending(look(6500), 4, start), start + 1000ms);
-    EXPECT_EQ(nudge.worth_sending(look(6500), 4, start + 2000ms), start + 2000ms);
+    EXPECT_EQ(nudge.worth_sending(look(6500), {.mired = 4}, start), start + 1000ms);
+    EXPECT_EQ(nudge.worth_sending(look(6500), {.mired = 4}, start + 2000ms), start + 2000ms);
 }
 
 TEST(Transition, IsWorthSendingAtOnceToTakeTheOutputs) {
@@ -93,7 +119,7 @@ TEST(Transition, IsWorthSendingAtOnceToTakeTheOutputs) {
     // Its first frame, the display's own white, looks the same as identity
     // but has to take the outputs' controls.
     const transition::Transition leaving(backend::Look{}, look(6400), start, 1000ms);
-    EXPECT_EQ(leaving.worth_sending(backend::Look{}, 4, start), start);
+    EXPECT_EQ(leaving.worth_sending(backend::Look{}, {.mired = 4}, start), start);
 }
 
 // A backend that records what it's asked to do, and takes `delay` to settle,
@@ -194,7 +220,7 @@ TEST(Driver, SendsAFrameOnlyOnceTheColourHasMovedAStep) {
     // The last frame is the target, however near; rounding to whole
     // kelvins can take up to 0.1 mired off the others.
     for (std::size_t i = 1; i + 1 < applied.size(); ++i) {
-        EXPECT_GE(mired(applied[i]) - mired(applied[i - 1]), transition::step_mired - 0.1) << i;
+        EXPECT_GE(mired(applied[i]) - mired(applied[i - 1]), transition::Steps{}.mired - 0.1) << i;
     }
 }
 
@@ -337,7 +363,7 @@ TEST(Driver, AnInstantRequestForItsTargetEndsTheTransition) {
     EXPECT_EQ(world.recorder.applied.back(), look(2500));
 }
 
-TEST(Driver, MovesOfLessThanAStepHappenAtOnce) {
+TEST(Driver, MovesOfAtMostAStepHappenAtOnce) {
     World world;
     world.driver.request(look(4000), 0ms);
     // 250 to 247.5 mired: nothing to show on the way.
@@ -345,8 +371,35 @@ TEST(Driver, MovesOfLessThanAStepHappenAtOnce) {
     const auto ends = world.driver.ends();
     EXPECT_TRUE(!ends || *ends <= Clock::now());
 
-    // 250 to 246.3 mired: a step or more takes its time.
-    world.driver.request(look(4060), 1000ms);
+    // One whole L*, the smallest brightness change: there's no frame between
+    // the two, so waiting would only delay the jump.
+    world.driver.request(look(4040, 99), 1000ms);
+    const auto nudged = world.driver.ends();
+    EXPECT_TRUE(!nudged || *nudged <= Clock::now());
+
+    // 250 to 246.3 mired: more than a step takes its time.
+    world.driver.request(look(4060, 99), 1000ms);
+    const auto moving = world.driver.ends();
+    ASSERT_TRUE(moving.has_value());
+    EXPECT_GT(*moving, Clock::now() + 500ms);
+}
+
+TEST(Driver, ABrightnessChangeTakesItsTimeHoweverLittleTheColourMoves) {
+    World world;
+    world.driver.request(look(4000), 0ms);
+    // Less than a step in mired, but 50 in L*.
+    world.driver.request(look(4040, 50), 1000ms);
+    const auto moving = world.driver.ends();
+    ASSERT_TRUE(moving.has_value());
+    EXPECT_GT(*moving, Clock::now() + 500ms);
+}
+
+TEST(Driver, ADimLookFadesBackToIdentity) {
+    World world;
+    world.driver.request(look(6500, 50), 0ms);
+    // The display's own white, but dimmed: unlike from 6500 K at full
+    // brightness, there's a way to go.
+    world.driver.request(backend::Look{}, 1000ms);
     const auto moving = world.driver.ends();
     ASSERT_TRUE(moving.has_value());
     EXPECT_GT(*moving, Clock::now() + 500ms);

@@ -25,6 +25,7 @@ struct Look {
     // Leave the compositor's own gamma ramps in place.
     bool identity = true;
     color::Temperature temperature = color::Temperature(color::Temperature::identity_kelvin);
+    color::Brightness brightness = color::Brightness(color::Brightness::max_percent);
 
     auto operator==(const Look&) const -> bool = default;
 };

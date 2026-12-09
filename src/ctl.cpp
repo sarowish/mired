@@ -41,6 +41,7 @@ struct Look {
     bool running = false;
     std::optional<bool> filter = {};
     std::optional<std::uint32_t> temperature = {};
+    std::optional<std::uint32_t> brightness = {};
 
     auto operator==(const Look&) const -> bool = default;
 
@@ -51,6 +52,9 @@ struct Look {
         }
         if (const auto kelvin = dbus::value_of<^^Interface::temperature>(values)) {
             temperature = *kelvin;
+        }
+        if (const auto percent = dbus::value_of<^^Interface::brightness>(values)) {
+            brightness = *percent;
         }
     }
 };
@@ -72,6 +76,9 @@ auto changes(
     if (after.temperature && (!before || before->temperature != after.temperature)) {
         changed.push_back("temperature");
     }
+    if (after.brightness && (!before || before->brightness != after.brightness)) {
+        changed.push_back("brightness");
+    }
     return changed;
 }
 
@@ -83,6 +90,9 @@ auto json(const Look& look, const std::vector<std::string_view>* changed) -> std
     }
     if (look.temperature) {
         line += std::format(",\"temperature\":{}", *look.temperature);
+    }
+    if (look.brightness) {
+        line += std::format(",\"brightness\":{}", *look.brightness);
     }
     if (changed != nullptr) {
         line += ",\"changed\":[";
@@ -149,7 +159,44 @@ auto perform(
         dbus::call<^^Interface::adjust_temperature>(
             bus,
             target,
-            std::get<By>(*command.value).kelvin,
+            std::get<By>(*command.value).delta,
+            duration
+        )
+    );
+    if (!moved) {
+        co_yield ex::with_error(std::move(moved).error());
+    }
+    co_return std::format("{}\n", *moved);
+}
+
+auto perform(
+    const Brightness& command,
+    dbus::Bus& bus,
+    const dbus::Target& target
+) -> event::Task<std::string> {
+    if (!command.value) {
+        auto percent = co_await event::into_result(dbus::get<^^Interface::brightness>(bus, target));
+        if (!percent) {
+            co_yield ex::with_error(std::move(percent).error());
+        }
+        co_return std::format("{}\n", *percent);
+    }
+    const auto duration = duration_ms(command.transition);
+    if (const auto* to = std::get_if<color::Brightness>(&*command.value)) {
+        auto applied = co_await event::into_result(
+            dbus::call<^^Interface::apply_brightness>(bus, target, to->percent(), duration)
+        );
+        if (!applied) {
+            co_yield ex::with_error(std::move(applied).error());
+        }
+        co_return std::format("{}\n", to->percent());
+    }
+    // The brightness it ends at, which the range may have stopped short.
+    auto moved = co_await event::into_result(
+        dbus::call<^^Interface::adjust_brightness>(
+            bus,
+            target,
+            std::get<By>(*command.value).delta,
             duration
         )
     );
@@ -198,7 +245,7 @@ auto perform(
     dbus::Bus& bus,
     const dbus::Target& target
 ) -> event::Task<std::string> {
-    // Both values from one reply, so from the same moment.
+    // Every value from one reply, so from the same moment.
     auto snapshot = co_await event::into_result(read_all(bus, target));
     if (!snapshot) {
         co_yield ex::with_error(std::move(snapshot).error());
@@ -223,7 +270,16 @@ auto perform(
     if (!kelvin) {
         co_yield ex::with_error(std::move(kelvin).error());
     }
-    co_return std::format("filter       {}\ntemperature  {} K\n", filter_text(*identity), *kelvin);
+    auto percent = dbus::require<^^Interface::brightness>(values);
+    if (!percent) {
+        co_yield ex::with_error(std::move(percent).error());
+    }
+    co_return std::format(
+        "filter       {}\ntemperature  {} K\nbrightness   {} %\n",
+        filter_text(*identity),
+        *kelvin,
+        *percent
+    );
 }
 
 // Follows mired's look as it changes, and as mired comes and goes: signals
@@ -343,6 +399,10 @@ auto is_change(const Temperature& command) -> bool {
     return command.value.has_value();
 }
 
+auto is_change(const Brightness& command) -> bool {
+    return command.value.has_value();
+}
+
 auto is_change(const Filter& command) -> bool {
     return command.state.has_value();
 }
@@ -412,6 +472,46 @@ auto perform_and_print(
     return perform(watch, bus, target, print);
 }
 
+// Reads `text`: whole digits as a Value, made by `from`, which fails if it's
+// out of range, or the same after `+` or `-` as a move. Fails with an
+// Expected otherwise.
+template <typename Value, typename Expected>
+auto parse_change(
+    std::string_view text,
+    err::Result<Value> (*from)(std::uint32_t)
+) -> err::Result<std::variant<Value, By>> {
+    const auto expected = [] {
+        return err::fail(Expected{});
+    };
+    if (text.empty()) {
+        return expected();
+    }
+    const bool relative = text.front() == '+' || text.front() == '-';
+    const auto digits = relative ? text.substr(1) : text;
+    // from_chars would take a second sign.
+    if (digits.empty() || !std::ranges::all_of(digits, [](char c) { return '0' <= c && c <= '9'; }))
+    {
+        return expected();
+    }
+    const auto* end = digits.data() + digits.size();
+    if (relative) {
+        std::int32_t delta = 0;
+        if (std::from_chars(digits.data(), end, delta).ec != std::errc{}) {
+            return expected();
+        }
+        return By{.delta = text.front() == '-' ? -delta : delta};
+    }
+    std::uint32_t number = 0;
+    if (std::from_chars(digits.data(), end, number).ec != std::errc{}) {
+        return expected();
+    }
+    auto value = from(number);
+    if (!value) {
+        return std::unexpected(std::move(value).error());
+    }
+    return *value;
+}
+
 // Runs `task`, then stops `end`.
 auto then_end(event::Task<> task, ex::inplace_stop_source& end) -> event::Task<> {
     if (auto done = co_await event::into_result(std::move(task)); !done) {
@@ -422,37 +522,18 @@ auto then_end(event::Task<> task, ex::inplace_stop_source& end) -> event::Task<>
 
 } // namespace
 
-auto parse_change(std::string text) -> err::Result<TemperatureChange> {
-    const auto expected = [] {
-        return err::fail(ExpectedChange{});
-    };
-    if (text.empty()) {
-        return expected();
-    }
-    const bool relative = text.front() == '+' || text.front() == '-';
-    const std::string_view digits = relative ? std::string_view(text).substr(1) : text;
-    // from_chars would take a second sign.
-    if (digits.empty() || !std::ranges::all_of(digits, [](char c) { return '0' <= c && c <= '9'; }))
-    {
-        return expected();
-    }
-    const auto* end = digits.data() + digits.size();
-    if (relative) {
-        std::int32_t kelvin = 0;
-        if (std::from_chars(digits.data(), end, kelvin).ec != std::errc{}) {
-            return expected();
-        }
-        return By{.kelvin = text.front() == '-' ? -kelvin : kelvin};
-    }
-    std::uint32_t kelvin = 0;
-    if (std::from_chars(digits.data(), end, kelvin).ec != std::errc{}) {
-        return expected();
-    }
-    auto temperature = color::Temperature::from_kelvin(kelvin);
-    if (!temperature) {
-        return std::unexpected(std::move(temperature).error());
-    }
-    return *temperature;
+auto parse_temperature_change(std::string text) -> err::Result<TemperatureChange> {
+    return parse_change<color::Temperature, ExpectedTemperatureChange>(
+        text,
+        &color::Temperature::from_kelvin
+    );
+}
+
+auto parse_brightness_change(std::string text) -> err::Result<BrightnessChange> {
+    return parse_change<color::Brightness, ExpectedBrightnessChange>(
+        text,
+        &color::Brightness::from_percent
+    );
 }
 
 auto check(const Ctl& ctl) -> err::Result<void> {
@@ -463,6 +544,16 @@ auto check(const Ctl& ctl) -> err::Result<void> {
             TransitionWithoutChange{
                 .command = "temperature",
                 .change = "changing the temperature",
+            }
+        );
+    }
+    if (const auto* brightness = std::get_if<Brightness>(&ctl.command);
+        brightness != nullptr && brightness->transition && !brightness->value)
+    {
+        return err::fail(
+            TransitionWithoutChange{
+                .command = "brightness",
+                .change = "changing the brightness",
             }
         );
     }

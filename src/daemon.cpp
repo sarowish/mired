@@ -50,52 +50,62 @@ public:
         std::uint32_t kelvin,
         std::int32_t duration_ms
     ) -> err::Result<void> override {
-        auto temperature = color::Temperature::from_kelvin(kelvin);
-        if (!temperature) {
-            return std::unexpected(std::move(temperature).error());
-        }
-        const auto duration = duration_of(duration_ms);
-        if (!duration) {
-            return std::unexpected(duration.error());
-        }
-        change({.identity = false, .temperature = *temperature}, *duration);
-        return {};
+        return color::Temperature::from_kelvin(kelvin).and_then(
+            [&](color::Temperature temperature) {
+                return turn_on(&backend::Look::temperature, temperature, duration_ms);
+            }
+        );
     }
 
     auto apply_identity(bool identity, std::int32_t duration_ms) -> err::Result<void> override {
-        const auto duration = duration_of(duration_ms);
-        if (!duration) {
-            return std::unexpected(duration.error());
-        }
-        change({.identity = identity, .temperature = look_.temperature}, *duration);
-        return {};
+        auto next = look_;
+        next.identity = identity;
+        return change(next, duration_ms);
     }
 
     auto toggle_identity(std::int32_t duration_ms) -> err::Result<bool> override {
-        if (auto applied = apply_identity(!look_.identity, duration_ms); !applied) {
-            return std::unexpected(std::move(applied).error());
-        }
-        return look_.identity;
+        return apply_identity(!look_.identity, duration_ms).transform([&] {
+            return look_.identity;
+        });
     }
 
     auto adjust_temperature(
         std::int32_t delta,
         std::int32_t duration_ms
     ) -> err::Result<std::uint32_t> override {
-        const auto duration = duration_of(duration_ms);
-        if (!duration) {
-            return std::unexpected(duration.error());
-        }
-        const auto target = std::clamp<std::int64_t>(
-            std::int64_t{look_.temperature.kelvin()} + delta,
-            color::Temperature::min_kelvin,
-            color::Temperature::max_kelvin
-        );
-        // In range, so it can't fail.
         const auto temperature =
-            color::Temperature::from_kelvin(static_cast<std::uint32_t>(target));
-        change({.identity = false, .temperature = *temperature}, *duration);
-        return look_.temperature.kelvin();
+            color::Temperature::clamped(std::int64_t{look_.temperature.kelvin()} + delta);
+        return turn_on(&backend::Look::temperature, temperature, duration_ms).transform([&] {
+            return temperature.kelvin();
+        });
+    }
+
+    auto brightness() const -> std::uint32_t override {
+        return look_.brightness.percent();
+    }
+
+    auto set_brightness(std::uint32_t percent) -> err::Result<void> override {
+        return apply_brightness(percent, -1);
+    }
+
+    auto apply_brightness(
+        std::uint32_t percent,
+        std::int32_t duration_ms
+    ) -> err::Result<void> override {
+        return color::Brightness::from_percent(percent).and_then([&](color::Brightness brightness) {
+            return turn_on(&backend::Look::brightness, brightness, duration_ms);
+        });
+    }
+
+    auto adjust_brightness(
+        std::int32_t delta,
+        std::int32_t duration_ms
+    ) -> err::Result<std::uint32_t> override {
+        const auto brightness =
+            color::Brightness::clamped(std::int64_t{look_.brightness.percent()} + delta);
+        return turn_on(&backend::Look::brightness, brightness, duration_ms).transform([&] {
+            return brightness.percent();
+        });
     }
 
 private:
@@ -109,20 +119,44 @@ private:
         return std::chrono::milliseconds(milliseconds);
     }
 
+    // Turns the filter on with `value` as the look's `part`, the rest of
+    // the look kept, over `duration_ms`.
+    template <typename Part>
+    auto turn_on(
+        Part backend::Look::* part,
+        Part value,
+        std::int32_t duration_ms
+    ) -> err::Result<void> {
+        auto next = look_;
+        next.identity = false;
+        next.*part = value;
+        return change(next, duration_ms);
+    }
+
+    // Moves to `look` over `duration_ms`, a client's duration, with -1 for
+    // the default; fails with transition::InvalidDuration, changing
+    // nothing, if it's below that.
+    //
     // Every request goes to the driver, even for the look already
     // requested, which decides what it changes: it may take back lost
     // outputs, or end a transition sooner.
-    auto change(backend::Look look, std::chrono::milliseconds duration) -> void {
+    auto change(backend::Look look, std::int32_t duration_ms) -> err::Result<void> {
+        const auto duration = duration_of(duration_ms);
+        if (!duration) {
+            return std::unexpected(duration.error());
+        }
         if (look != look_) {
             log::debug(
                 {{"identity", look.identity},
                     {"kelvin", look.temperature.kelvin()},
-                    {"transition_ms", duration.count()}},
+                    {"brightness", look.brightness.percent()},
+                    {"transition_ms", duration->count()}},
                 "changed the look"
             );
         }
         look_ = look;
-        driver_->request(look_, duration);
+        driver_->request(look_, *duration);
+        return {};
     }
 
     transition::Driver* driver_;
@@ -251,10 +285,15 @@ auto compositor_left(const err::Error& error) -> bool {
 }
 
 auto starting_look(const Settings& settings) -> backend::Look {
-    if (!settings.temperature) {
+    if (!settings.temperature && !settings.brightness) {
         return {};
     }
-    return {.identity = false, .temperature = *settings.temperature};
+    const backend::Look defaults;
+    return {
+        .identity = false,
+        .temperature = settings.temperature.value_or(defaults.temperature),
+        .brightness = settings.brightness.value_or(defaults.brightness),
+    };
 }
 
 // Starts the transition to the starting look, says mired is ready once its
@@ -266,15 +305,17 @@ auto serve(
     backend::WlrGammaControl& gamma,
     transition::Driver& driver
 ) -> event::Task<> {
-    Control controller(driver, starting_look(settings), settings.transition);
-    if (settings.temperature) {
+    const auto look = starting_look(settings);
+    Control controller(driver, look, settings.transition);
+    if (!look.identity) {
         log::info(
-            {{"kelvin", settings.temperature->kelvin()},
+            {{"kelvin", look.temperature.kelvin()},
+                {"brightness", look.brightness.percent()},
                 {"transition_ms", settings.transition.count()}},
-            "moving to the starting colour temperature"
+            "moving to the starting look"
         );
     } else {
-        log::info("started without a colour temperature; the outputs keep their gamma");
+        log::info("started without a look; the outputs keep their gamma");
     }
     // The first frame went out with the request, so this is the
     // transition under way, with every output's control taken.

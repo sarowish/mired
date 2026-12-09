@@ -76,6 +76,35 @@ public:
         std::int32_t delta,
         std::int32_t duration_ms
     ) -> err::Result<std::uint32_t> = 0;
+
+    // The requested brightness, kept while Identity is on: how light white
+    // looks, as a percentage of the temperature's full white on the CIE 1976
+    // L* scale, from 5 to 100. Reads the target, not what a transition
+    // shows on the way.
+    [[=dbus::property]]
+    virtual auto brightness() const -> std::uint32_t = 0;
+
+    // As ApplyBrightness over the default duration.
+    virtual auto set_brightness(std::uint32_t percent) -> err::Result<void> = 0;
+
+    // Sets the brightness and turns Identity off, over `duration_ms` as for
+    // ApplyTemperature. Fails with color::BrightnessOutOfRange or
+    // transition::InvalidDuration, changing nothing.
+    [[=dbus::method]]
+    virtual auto apply_brightness(
+        std::uint32_t percent,
+        std::int32_t duration_ms
+    ) -> err::Result<void> = 0;
+
+    // Moves the requested brightness by `delta`, as far as 5 to 100 allows,
+    // turns Identity off, and returns the new brightness. The duration is
+    // as for ApplyTemperature.
+    [[=dbus::method,
+      =dbus::returns("brightness")]]
+    virtual auto adjust_brightness(
+        std::int32_t delta,
+        std::int32_t duration_ms
+    ) -> err::Result<std::uint32_t> = 0;
 };
 
 } // namespace mired::control

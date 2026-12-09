@@ -1,8 +1,10 @@
 # mired
 
-`mired` is a colour-temperature daemon for Wayland compositors. It smoothly transitions your outputs to a colour temperature you choose (1000 to 25000 K) and holds it across hotplugged outputs until you change it or turn the filter off.
+`mired` is a colour-temperature and brightness daemon for Wayland compositors. It smoothly transitions your outputs to a colour temperature (1000 to 25000 K) and brightness (5 to 100) you choose, and holds that look across hotplugged outputs until you change it or turn the filter off.
 
-You control it with `mired ctl` or over D-Bus, from keybindings, scripts, or a status bar. It has no built-in scheduler or config file.
+Brightness is how light white looks as a whole-number percentage of the current temperature's full white. It uses the CIE 1976 L* (perceived lightness) scale, so equal steps look equally large. At 100, colours are unchanged; because brightness is relative to the temperature's white, warm temperatures are dimmer to begin with.
+
+You control `mired` with `mired ctl` or over D-Bus, from keybindings, scripts, or a status bar. It has no built-in scheduler or config file.
 
 ## Compositors
 
@@ -18,8 +20,8 @@ So far `mired` has been tested on **niri**. If a compositor does not support `wl
 ## Limits
 
 - **No schedule, location, or config file.** `mired` changes the look only when given startup flags or told via `mired ctl` or D-Bus.
-- **Colour temperature and filter on/off only.** Brightness and gamma adjustments are not supported.
-- **One look for all outputs.** Per-output temperatures are not supported.
+- **Colour temperature, brightness, and filter on/off only.** Gamma adjustments are not supported.
+- **One look for all outputs.** Per-output settings are not supported.
 - **Display model.** Gamma ramps assume sRGB (BT.709) primaries and a 2.2 power-law transfer function, so wide-gamut or differently calibrated monitors will come out slightly off.
 - **One gamma client per output.** `wlr-gamma-control-unstable-v1` grants exclusive control of each output to one client at a time. While the filter is off, `mired` releases its controls so the compositor restores its own ramps. If another program holds an output's gamma control, `mired` leaves that output alone and tries to reacquire it on the next change that turns or keeps the filter on.
 
@@ -143,10 +145,10 @@ mired --version
 ### In a terminal
 
 ```sh
-mired -t 4000
+mired -t 4000 -b 80
 ```
 
-Changes take 1 second by default; pass `--transition 500ms`, `1.5s`, or `0` for immediate changes, and `-v` / `--verbose` for debug logs. Starting `mired` without `-t` / `--temperature` leaves colours untouched until a client changes them. Daemon options cannot be combined with `mired ctl`; run `mired --help` for full usage.
+Pass `-t` / `--temperature` (1000 to 25000 K), `-b` / `--brightness` (5 to 100), or both to start with the filter on; whichever is omitted uses its default (6500 K or 100). Starting `mired` with neither leaves the outputs untouched until a client changes the look. Changes take 1 second by default; pass `--transition 500ms`, `1.5s`, or `0` for immediate changes, and `-v` / `--verbose` for debug logs. Daemon options cannot be combined with `mired ctl`; run `mired --help` for full usage.
 
 `mired` can start without a D-Bus session bus and connects once one becomes available. Pressing Ctrl-C (or sending `SIGTERM`) fades the outputs back to the compositor's original gamma unless the graphical session is ending; a second signal exits immediately.
 
@@ -156,7 +158,7 @@ Changes take 1 second by default; pass `--transition 500ms`, `1.5s`, or `0` for 
 systemctl --user enable --now mired
 ```
 
-The unit starts and stops with `graphical-session.target` and launches `mired` with no initial temperature. To start warm, override `ExecStart=` with `systemctl --user edit mired`:
+The unit starts and stops with `graphical-session.target` and launches `mired` with no starting look. To set a starting look (with `-t`, `-b`, or both), override `ExecStart=` with `systemctl --user edit mired`:
 
 ```ini
 [Service]
@@ -174,7 +176,7 @@ Start `mired` from your compositor's startup config. When the compositor closes 
 
 ```kdl
 spawn-at-startup "mired"
-// or with a starting temperature:
+// or with a starting look:
 // spawn-at-startup "mired" "-t" "4000"
 ```
 
@@ -182,11 +184,11 @@ Do not run both compositor autostart and the systemd user unit, as only one inst
 
 ### D-Bus activation
 
-`mired` installs `io.github.sarowish.Mired1.service` on the session bus. Commands that change the look (such as `mired ctl temperature 4000`) start `mired` automatically if it is not running; read-only commands (`status`, `watch`, and bare `temperature` or `filter`) never start it. If activation fails right after installing, log out and back in so the session bus sees the new service file.
+`mired` installs `io.github.sarowish.Mired1.service` on the session bus. Commands that change the look (such as `mired ctl temperature 4000` or `mired ctl brightness 70`) start `mired` automatically if it is not running; read-only commands (`status`, `watch`, and bare `temperature`, `brightness`, or `filter`) never start it. If activation fails right after installing, log out and back in so the session bus sees the new service file.
 
 - **With systemd:** D-Bus starts `mired` through `mired.service` (`SystemdService=mired.service`), which requires an active `graphical-session.target` and `WAYLAND_DISPLAY` in the systemd user environment. Both `dbus-broker` and `dbus-daemon --systemd-activation` fail if that unit is missing instead of falling back to `Exec=`, which is why `--systemd-unit=n` is only for non-systemd systems.
 - **Without systemd:** the session bus runs `Exec=` directly, which requires `WAYLAND_DISPLAY` in the D-Bus activation environment (for example, `dbus-update-activation-environment WAYLAND_DISPLAY` during session startup).
-- **Initial temperature:** because the default service files start `mired` without `-t`, it starts with the filter off and its temperature at 6500 K (neutral). Activating it with `mired ctl filter on` or `mired ctl filter toggle` turns the filter on at 6500 K with no visible change until you set a temperature with `mired ctl temperature <kelvin>` or add `-t` to `ExecStart=`.
+- **Starting look:** because the default service files start `mired` without `-t` or `-b`, it starts with the filter off, temperature at 6500 K, and brightness at 100 (neutral). Activating it with `mired ctl filter on` or `mired ctl filter toggle` turns the filter on at 6500 K and 100% brightness with no visible change until you change the temperature or brightness with `mired ctl`, or add `-t` or `-b` to `ExecStart=`.
 
 ## Using `mired ctl`
 
@@ -196,18 +198,22 @@ Commands that change the look print the resulting value:
 mired ctl temperature 4000                     # 4000 (turns the filter on)
 mired ctl temperature -500                     # 3500 (clamped to 1000–25000 K)
 mired ctl temperature +500 --transition 500ms  # 4000
+mired ctl brightness 70                        # 70 (turns the filter on)
+mired ctl brightness -10                       # 60 (clamped to 5–100)
+mired ctl brightness +10 --transition 500ms    # 70
 mired ctl filter off                           # off
 mired ctl filter on                            # on
 mired ctl filter toggle                        # off
 mired ctl filter toggle --transition 0         # on
 ```
 
-Rapid relative steps add up against the target temperature rather than waiting for an in-flight transition.
+`temperature` and `brightness` take plain whole numbers (not `4000K` or `70%`). Turning the filter off restores the compositor's own gamma for both temperature and brightness while keeping both values for when the filter comes back on. Rapid relative steps add up against the target value rather than waiting for an in-flight transition.
 
-Commands that read the look print bare values (`temperature`, `filter`), a summary (`status`), or JSON (`status --json`):
+Commands that read the look print bare values (`temperature`, `brightness`, `filter`), a summary (`status`), or JSON (`status --json`):
 
 ```sh
 mired ctl temperature             # 4000
+mired ctl brightness              # 70
 mired ctl filter                  # on
 mired ctl status
 ```
@@ -215,6 +221,7 @@ mired ctl status
 ```text
 filter       on
 temperature  4000 K
+brightness   70 %
 ```
 
 ```sh
@@ -222,7 +229,7 @@ mired ctl status --json
 ```
 
 ```json
-{"running":true,"filter":true,"temperature":4000}
+{"running":true,"filter":true,"temperature":4000,"brightness":70}
 ```
 
 When `mired` is not running, `status --json` prints `{"running":false}` and exits `0`; plain `status` and bare reads exit `1`.
@@ -233,11 +240,12 @@ To follow changes in a status bar or script:
 mired ctl watch
 ```
 
-`watch` prints one unbuffered JSON line immediately and another whenever the state or running status changes:
+`watch` prints one unbuffered JSON line immediately and another whenever the look or running status changes (`changed` lists every field present on the first line and whenever `mired` starts again):
 
 ```json
-{"running":true,"filter":false,"temperature":4000,"changed":["running","filter","temperature"]}
-{"running":true,"filter":true,"temperature":3800,"changed":["filter","temperature"]}
+{"running":true,"filter":false,"temperature":4000,"brightness":100,"changed":["running","filter","temperature","brightness"]}
+{"running":true,"filter":true,"temperature":3800,"brightness":100,"changed":["filter","temperature"]}
+{"running":true,"filter":true,"temperature":3800,"brightness":70,"changed":["brightness"]}
 {"running":false,"changed":["running"]}
 ```
 
@@ -245,7 +253,7 @@ mired ctl watch
 
 - `0` — success (including `status --json` when `mired` is not running)
 - `1` — runtime or D-Bus error (including `mired` not running on reads other than `status --json` and `watch`)
-- `2` — invalid arguments (for example, an out-of-range temperature, or `--transition` given without a change)
+- `2` — invalid arguments (for example, an out-of-range value, a unit suffix such as `70%`, or `--transition` given without a change)
 - `3` *(daemon only)* — compositor does not support `wlr-gamma-control-unstable-v1`
 
 Run `mired --help`, `mired ctl --help`, or `mired ctl <command> --help` for full usage.
@@ -259,15 +267,18 @@ Run `mired --help`, `mired ctl --help`, or `mired ctl <command> --help` for full
 | Member | Kind | Signature | Description |
 |---|---|---|---|
 | `Temperature` | Property (r/w) | `u` | Target temperature in kelvins (1000–25000); writing applies over the default transition and sets `Identity` to `false` |
+| `Brightness` | Property (r/w) | `u` | Target brightness as perceived lightness (5–100); writing applies over the default transition and sets `Identity` to `false` |
 | `Identity` | Property (r/w) | `b` | `true` when the filter is off (outputs have or are returning to the compositor's gamma); writing applies over the default transition |
 | `ApplyTemperature` | Method | `(u, i) -> ()` | `(kelvin, duration_ms)` — sets temperature and turns `Identity` off |
+| `AdjustTemperature` | Method | `(i, i) -> (u)` | `(delta, duration_ms)` — moves temperature by `delta` (clamped), turns `Identity` off, and returns the new temperature |
+| `ApplyBrightness` | Method | `(u, i) -> ()` | `(percent, duration_ms)` — sets brightness and turns `Identity` off |
+| `AdjustBrightness` | Method | `(i, i) -> (u)` | `(delta, duration_ms)` — moves brightness by `delta` (clamped), turns `Identity` off, and returns the new brightness |
 | `ApplyIdentity` | Method | `(b, i) -> ()` | `(identity, duration_ms)` — turns `Identity` on or off |
 | `ToggleIdentity` | Method | `(i) -> (b)` | `(duration_ms)` — toggles `Identity` atomically and returns the new value |
-| `AdjustTemperature` | Method | `(i, i) -> (u)` | `(delta, duration_ms)` — moves temperature by `delta` (clamped), turns `Identity` off, and returns the new temperature |
 
 - `duration_ms` takes `-1` for the daemon's default transition, `0` for an immediate change, or positive milliseconds.
-- Both properties emit `org.freedesktop.DBus.Properties.PropertiesChanged` and report the target look rather than intermediate transition frames.
-- Invalid arguments fail with `io.github.sarowish.Mired1.Error.TemperatureOutOfRange` or `io.github.sarowish.Mired1.Error.InvalidDuration` without changing state.
+- All properties emit `org.freedesktop.DBus.Properties.PropertiesChanged` and report the target look rather than intermediate transition frames.
+- Invalid arguments fail with `io.github.sarowish.Mired1.Error.TemperatureOutOfRange`, `io.github.sarowish.Mired1.Error.BrightnessOutOfRange`, or `io.github.sarowish.Mired1.Error.InvalidDuration` without changing state.
 
 See [src/control.cppm](src/control.cppm) for the interface definition, or inspect and call it with `busctl` (`--` stops `busctl` from treating `-1` as an option):
 

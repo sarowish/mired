@@ -1,5 +1,5 @@
 {
-  description = "mired: colour temperature daemon for Wayland compositors";
+  description = "mired: Colour temperature and brightness daemon for Wayland";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

@@ -13,8 +13,18 @@ auto mix(Temperature from, Temperature to, double t) -> Temperature {
     return *Temperature::from_kelvin(static_cast<std::uint32_t>(std::lround(1e6 / between)));
 }
 
-auto ramp(Rgb white, std::size_t size) -> Ramp {
+auto mix(Brightness from, Brightness to, double t) -> Brightness {
+    const auto lightness = [](Brightness brightness) {
+        return static_cast<double>(brightness.percent());
+    };
+    const double between = lightness(from) + (lightness(to) - lightness(from)) * t;
+    // Between two supported brightnesses, so supported too.
+    return *Brightness::from_percent(static_cast<std::uint32_t>(std::lround(between)));
+}
+
+auto ramp(Rgb white, Brightness brightness, std::size_t size) -> Ramp {
     Ramp ramp(size);
+    const double light = luminance(brightness);
     const std::array<std::pair<double, std::span<std::uint16_t>>, 3> channels{{
         {white.red, std::span(ramp.values_).first(size)},
         {white.green, std::span(ramp.values_).subspan(size, size)},
@@ -27,7 +37,7 @@ auto ramp(Rgb white, std::size_t size) -> Ramp {
     };
 
     for (const auto& [linear, entries] : channels) {
-        const double top = std::pow(linear, 1 / DisplayModel::gamma) * 65'535;
+        const double top = std::pow(linear * light, 1 / DisplayModel::gamma) * 65'535;
         for (std::size_t i = 0; i < size; ++i) {
             entries[i] = static_cast<std::uint16_t>(std::lround(top * input(i)));
         }

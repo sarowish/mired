@@ -212,7 +212,7 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = "Colour temperature daemon for Wayland compositors";
+    description = "Colour temperature and brightness daemon for Wayland";
     homepage = "https://github.com/sarowish/mired";
     # The binary embeds the CIE colour-matching table, the code generated
     # from the wlr-gamma-control protocol, and beman.execution.
