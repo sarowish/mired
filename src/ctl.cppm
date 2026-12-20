@@ -31,11 +31,24 @@ using TemperatureChange = std::variant<color::Temperature, By>;
 // What `brightness` was given: a brightness to set, or a move.
 using BrightnessChange = std::variant<color::Brightness, By>;
 
+// A move by this factor, for the gamma.
+struct Times {
+    double factor;
+
+    auto operator==(const Times&) const -> bool = default;
+};
+
+// What `gamma` was given: a gamma to set, or a move.
+using GammaChange = std::variant<color::Gamma, Times>;
+
 struct [[=err::display("expected a temperature such as 4000, or a change such as +500 or -500")]]
 ExpectedTemperatureChange {};
 
 struct [[=err::display("expected a brightness such as 70, or a change such as +10 or -10")]]
 ExpectedBrightnessChange {};
+
+struct [[=err::display("expected a gamma such as 1.2, or a change such as x1.1 or /1.1")]]
+ExpectedGammaChange {};
 
 // Reads `4000` as a temperature, failing as color::Temperature::from_kelvin
 // does if it's out of range, and `+500` or `-500` as a move.
@@ -44,6 +57,12 @@ auto parse_temperature_change(std::string text) -> err::Result<TemperatureChange
 // Reads `70` as a brightness, failing as color::Brightness::from_percent
 // does if it's out of range, and `+10` or `-10` as a move.
 auto parse_brightness_change(std::string text) -> err::Result<BrightnessChange>;
+
+// Reads `1.2` as a gamma, failing as color::Gamma::from_value does if it's
+// out of range, `x1.1` as a move by the factor 1.1, and `/1.1` as one by
+// 1 / 1.1, which undoes it. The number after `x` or `/` has to be above 0:
+// otherwise it fails with color::InvalidGammaFactor.
+auto parse_gamma_change(std::string text) -> err::Result<GammaChange>;
 
 enum class Switch {
     on,
@@ -79,6 +98,22 @@ Brightness {
     std::optional<std::chrono::milliseconds> transition;
 };
 
+struct [[=cli::about("Changes the gamma, or prints it.")]]
+Gamma {
+    [[=cli::positional,
+      =cli::value_name("value|xN|/N"),
+      =cli::help(
+          "Set it, 0.1 to 10 (above 1 lightens the mid-tones), or multiply or divide it by N; "
+          "any of these turns the filter on"
+      ),
+      =cli::parse_with(&parse_gamma_change)]]
+    std::optional<GammaChange> value;
+
+    [[=cli::help("Take this long to change, such as 500ms or 1.5s, or 0 for at once"),
+      =cli::value_name("duration")]]
+    std::optional<std::chrono::milliseconds> transition;
+};
+
 struct [[=cli::about("Turns the filter on or off, or prints whether it's on.")]]
 Filter {
     [[=cli::positional,
@@ -102,7 +137,7 @@ Watch {};
 struct [[=cli::about("Changes or reads the look of a running mired.")]]
 Ctl {
     [[=cli::commands]]
-    std::variant<Temperature, Brightness, Filter, Status, Watch> command;
+    std::variant<Temperature, Brightness, Gamma, Filter, Status, Watch> command;
 };
 
 // `command` was given --transition without a change to make, so it would
@@ -131,6 +166,12 @@ Refused {
     std::string message;
 };
 
+// mired gave a gamma that isn't a finite number, which ctl can't print.
+struct [[=err::display("mired gave {gamma} as the gamma, which isn't a finite number")]]
+GammaNotFinite {
+    double gamma;
+};
+
 // mired's object, on its bus name.
 auto mired() -> dbus::Target;
 
@@ -139,14 +180,15 @@ auto mired() -> dbus::Target;
 // with auto-start allowed, reads without, whatever `target` says. `watch`
 // runs until stopped, or until `print` fails; the others complete once
 // they've printed. Fails with NotRunning, CantStart or Refused, with
-// `print`'s error if it fails, or with the bus's.
+// GammaNotFinite, with `print`'s error if it fails, or with the bus's.
 //
 // `watch` and `status --json` print the look as one line of JSON:
 //
-//     {"running":true,"filter":true,"temperature":4000,"brightness":70,"changed":["temperature"]}
+//     {"running":true,"filter":true,"temperature":4000,"brightness":70,"gamma":1.2,"changed":["temperature"]}
 //     {"running":false,"changed":["running"]}
 //
-// `filter`, `temperature` and `brightness` only while mired runs. `watch`'s
+// `filter`, `temperature`, `brightness` and `gamma` only while mired runs,
+// the gamma to 6 significant digits. `watch`'s
 // lines name what changed since the last, the first everything;
 // `status --json`'s have no `changed`, and say `{"running":false}` instead
 // of failing.

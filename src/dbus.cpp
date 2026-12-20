@@ -541,6 +541,8 @@ auto read_value(sd_bus_message* message, char type) -> err::Result<Value> {
         return read(std::int32_t{0});
     case 'u':
         return read(std::uint32_t{0});
+    case 'd':
+        return read(0.0);
     case 's':
         return read(std::string());
     default:

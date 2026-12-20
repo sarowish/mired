@@ -41,11 +41,13 @@ constexpr std::chrono::milliseconds instant{0};
 // Longer than any test runs, so a transition is still under way.
 constexpr std::chrono::milliseconds endless{60'000};
 
-// What a four-entry output gets for `kelvin` at `percent` brightness.
-auto ramp_for(std::uint32_t kelvin, std::uint32_t percent = 100) -> color::Ramp {
+// What a four-entry output gets for `kelvin` at `percent` brightness and
+// `gamma`.
+auto ramp_for(std::uint32_t kelvin, std::uint32_t percent = 100, double gamma = 1) -> color::Ramp {
     return color::ramp(
         color::white_point(*color::Temperature::from_kelvin(kelvin)),
         *color::Brightness::from_percent(percent),
+        *color::Gamma::from_value(gamma),
         4
     );
 }
@@ -214,24 +216,28 @@ TEST(Daemon, PutsTheStartingTemperatureOnEveryOutput) {
     }
 }
 
-TEST(Daemon, ABrightnessAloneStartsWithTheFilterOn) {
-    World world;
-    int controls = 0;
-    const auto outcome = world.run(
-        {.brightness = color::Brightness(50), .transition = instant},
-        once_ready(world, controls)
-    );
-    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
-    EXPECT_EQ(controls, 2);
+TEST(Daemon, ABrightnessOrAGammaAloneStartsWithTheFilterOn) {
     // 6500 K at L* 50: every channel tops out at 0.18419 ^ (1 / 2.2) ×
-    // 65535 = 30373.83, and with four entries runs through its thirds.
-    const std::vector<std::uint16_t> dim{0, 10'125, 20'249, 30'374};
-    const auto& uploads = world.compositor.uploads();
-    ASSERT_EQ(uploads.size(), 2u);
-    for (const auto& upload : uploads) {
-        EXPECT_EQ(upload.red, dim);
-        EXPECT_EQ(upload.green, dim);
-        EXPECT_EQ(upload.blue, dim);
+    // 65535 = 30373.83, and with four entries runs through its thirds. At
+    // gamma 2, every channel runs through 65535 times the square roots of
+    // 1/3 and 2/3: 37836.65 and 53509.10.
+    const std::vector<std::pair<daemon::Settings, std::vector<std::uint16_t>>> starts{
+        {{.brightness = color::Brightness(50), .transition = instant}, {0, 10'125, 20'249, 30'374}},
+        {{.gamma = color::Gamma(2), .transition = instant}, {0, 37'837, 53'509, 65'535}},
+    };
+    for (const auto& [settings, ramp] : starts) {
+        World world;
+        int controls = 0;
+        const auto outcome = world.run(settings, once_ready(world, controls));
+        ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+        EXPECT_EQ(controls, 2);
+        const auto& uploads = world.compositor.uploads();
+        ASSERT_EQ(uploads.size(), 2u);
+        for (const auto& upload : uploads) {
+            EXPECT_EQ(upload.red, ramp);
+            EXPECT_EQ(upload.green, ramp);
+            EXPECT_EQ(upload.blue, ramp);
+        }
     }
 }
 
@@ -603,6 +609,14 @@ auto adjust_brightness(
     return dbus::call<^^Interface::adjust_brightness>(bus.bus(), mired(), delta, duration_ms);
 }
 
+auto adjust_gamma(
+    test::BusDaemon& bus,
+    double factor,
+    std::int32_t duration_ms = -1
+) -> event::Task<double> {
+    return dbus::call<^^Interface::adjust_gamma>(bus.bus(), mired(), factor, duration_ms);
+}
+
 auto toggle_identity(test::BusDaemon& bus, std::int32_t duration_ms) -> event::Task<bool> {
     return dbus::call<^^Interface::toggle_identity>(bus.bus(), mired(), duration_ms);
 }
@@ -706,6 +720,41 @@ TEST(Daemon, AdjustBrightnessStopsAtTheSupportedRange) {
     EXPECT_EQ(answers, (std::vector<std::uint32_t>{90, 5, 100, 100}));
 }
 
+auto adjust_gamma_past_the_top(
+    World& world,
+    std::vector<double>& answers,
+    std::optional<err::Error>& refusal
+) -> event::Task<> {
+    co_await world.buses[0].name_requested(1);
+    answers.push_back(co_await adjust_gamma(world.buses[0], 2));
+    answers.push_back(co_await adjust_gamma(world.buses[0], 1e308));
+    auto refused = co_await event::into_result(adjust_gamma(world.buses[0], 0));
+    if (refused) {
+        ADD_FAILURE() << "a factor of 0 was accepted";
+    } else {
+        refusal = std::move(refused).error();
+    }
+    answers.push_back(co_await get<^^Interface::gamma>(world.buses[0]));
+}
+
+TEST(Daemon, AdjustGammaMultipliesAsFarAsTheRangeAllows) {
+    World world;
+    std::vector<double> answers;
+    std::optional<err::Error> refusal;
+    const auto outcome = world.run(
+        {.temperature = color::Temperature(3400)},
+        adjust_gamma_past_the_top(world, answers, refusal)
+    );
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    // From 1: twice, then as far as 10 goes; the refused factor changed
+    // nothing.
+    EXPECT_EQ(answers, (std::vector<double>{2, 10, 10}));
+    ASSERT_TRUE(refusal.has_value());
+    const auto* failed = refusal->as<dbus::CallFailed>();
+    ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
+    EXPECT_EQ(failed->error, "io.github.sarowish.Mired1.Error.InvalidGammaFactor");
+}
+
 auto change_one_at_a_time(World& world) -> event::Task<> {
     // Until each output has had `count` uploads: an instant change still
     // waits for the next frame, if one went out less than a frame interval
@@ -721,7 +770,9 @@ auto change_one_at_a_time(World& world) -> event::Task<> {
     co_await uploaded(2);
     co_await apply_temperature(world.buses[0], 4000, 0);
     co_await uploaded(3);
-    co_await world.buses[0].changes_arrived(2);
+    co_await set<^^Interface::gamma>(world.buses[0], 2.0);
+    co_await uploaded(4);
+    co_await world.buses[0].changes_arrived(3);
 }
 
 TEST(Daemon, ChangingOnePartOfTheLookKeepsTheOthers) {
@@ -733,15 +784,15 @@ TEST(Daemon, ChangingOnePartOfTheLookKeepsTheOthers) {
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     for (const auto* output : {"DP-1", "HDMI-A-1"}) {
         const auto uploads = uploads_to(world.compositor.uploads(), output);
-        ASSERT_EQ(uploads.size(), 3u) << output;
-        // The brightness kept the temperature, and the temperature the
-        // brightness.
+        ASSERT_EQ(uploads.size(), 4u) << output;
+        // Each change kept the parts it didn't change.
         EXPECT_TRUE(shows(uploads[1], ramp_for(3400, 50))) << output;
         EXPECT_TRUE(shows(uploads[2], ramp_for(4000, 50))) << output;
+        EXPECT_TRUE(shows(uploads[3], ramp_for(4000, 50, 2))) << output;
     }
     // Identity was off already: only what changed.
     const auto& changes = world.buses[0].properties_changed();
-    ASSERT_EQ(changes.size(), 2u);
+    ASSERT_EQ(changes.size(), 3u);
     EXPECT_EQ(
         changes[0].changed,
         (std::map<std::string, test::Value>{{"Brightness", std::uint32_t{50}}})
@@ -750,6 +801,7 @@ TEST(Daemon, ChangingOnePartOfTheLookKeepsTheOthers) {
         changes[1].changed,
         (std::map<std::string, test::Value>{{"Temperature", std::uint32_t{4000}}})
     );
+    EXPECT_EQ(changes[2].changed, (std::map<std::string, test::Value>{{"Gamma", 2.0}}));
 }
 
 auto toggle_twice(World& world, std::vector<bool>& answers) -> event::Task<> {
@@ -774,7 +826,8 @@ auto turn_identity_on(
     World& world,
     int& controls,
     std::uint32_t& temperature,
-    std::uint32_t& brightness
+    std::uint32_t& brightness,
+    double& gamma
 ) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     co_await set<^^Interface::identity>(world.buses[0], true);
@@ -788,6 +841,7 @@ auto turn_identity_on(
     controls = world.compositor.gamma_controls();
     temperature = co_await get<^^Interface::temperature>(world.buses[0]);
     brightness = co_await get<^^Interface::brightness>(world.buses[0]);
+    gamma = co_await get<^^Interface::gamma>(world.buses[0]);
 }
 
 TEST(Daemon, IdentityGivesTheOutputsBackAndKeepsTheLook) {
@@ -795,25 +849,29 @@ TEST(Daemon, IdentityGivesTheOutputsBackAndKeepsTheLook) {
     int controls = -1;
     std::uint32_t temperature = 0;
     std::uint32_t brightness = 0;
+    double gamma = 0;
     const auto outcome = world.run(
         {
             .temperature = color::Temperature(3400),
             .brightness = color::Brightness(50),
+            .gamma = color::Gamma(2),
             .transition = instant,
         },
-        turn_identity_on(world, controls, temperature, brightness)
+        turn_identity_on(world, controls, temperature, brightness, gamma)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_EQ(controls, 0);
     EXPECT_EQ(temperature, 3400u);
     EXPECT_EQ(brightness, 50u);
+    EXPECT_EQ(gamma, 2.0);
 }
 
 auto set_out_of_range(
     World& world,
     std::vector<err::Error>& refusals,
     std::uint32_t& temperature,
-    std::uint32_t& brightness
+    std::uint32_t& brightness,
+    double& gamma
 ) -> event::Task<> {
     co_await world.buses[0].name_requested(1);
     auto kelvin = co_await event::into_result(
@@ -827,8 +885,13 @@ auto set_out_of_range(
     if (!percent) {
         refusals.push_back(std::move(percent).error());
     }
+    auto value = co_await event::into_result(set<^^Interface::gamma>(world.buses[0], 20.0));
+    if (!value) {
+        refusals.push_back(std::move(value).error());
+    }
     temperature = co_await get<^^Interface::temperature>(world.buses[0]);
     brightness = co_await get<^^Interface::brightness>(world.buses[0]);
+    gamma = co_await get<^^Interface::gamma>(world.buses[0]);
 }
 
 TEST(Daemon, OutOfRangeValuesAreRefused) {
@@ -836,9 +899,14 @@ TEST(Daemon, OutOfRangeValuesAreRefused) {
     std::vector<err::Error> refusals;
     std::uint32_t temperature = 0;
     std::uint32_t brightness = 0;
+    double gamma = 0;
     const auto outcome = world.run(
-        {.temperature = color::Temperature(3400), .brightness = color::Brightness(50)},
-        set_out_of_range(world, refusals, temperature, brightness)
+        {
+            .temperature = color::Temperature(3400),
+            .brightness = color::Brightness(50),
+            .gamma = color::Gamma(2),
+        },
+        set_out_of_range(world, refusals, temperature, brightness, gamma)
     );
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     std::vector<std::string> errors;
@@ -852,11 +920,13 @@ TEST(Daemon, OutOfRangeValuesAreRefused) {
         (std::vector<std::string>{
             "io.github.sarowish.Mired1.Error.TemperatureOutOfRange",
             "io.github.sarowish.Mired1.Error.BrightnessOutOfRange",
+            "io.github.sarowish.Mired1.Error.GammaOutOfRange",
         })
     );
-    // Neither changed anything.
+    // None changed anything.
     EXPECT_EQ(temperature, 3400u);
     EXPECT_EQ(brightness, 50u);
+    EXPECT_EQ(gamma, 2.0);
 }
 
 auto apply_with_duration(

@@ -38,6 +38,8 @@ class FakeMired final : public control::Interface {
 public:
     std::uint32_t kelvin = 4000;
     std::uint32_t percent = 100;
+    // The gamma.
+    double level = 1;
     bool off = false;
     std::vector<std::string> changes;
 
@@ -119,6 +121,28 @@ public:
         percent = static_cast<std::uint32_t>(static_cast<std::int32_t>(percent) + delta);
         off = false;
         return percent;
+    }
+
+    auto gamma() const -> double override {
+        return level;
+    }
+
+    auto set_gamma(double value) -> err::Result<void> override {
+        return apply_gamma(value, -1);
+    }
+
+    auto apply_gamma(double value, std::int32_t duration_ms) -> err::Result<void> override {
+        changes.push_back(std::format("ApplyGamma {} {}", value, duration_ms));
+        level = value;
+        off = false;
+        return {};
+    }
+
+    auto adjust_gamma(double factor, std::int32_t duration_ms) -> err::Result<double> override {
+        changes.push_back(std::format("AdjustGamma {} {}", factor, duration_ms));
+        level *= factor;
+        off = false;
+        return level;
     }
 };
 
@@ -244,6 +268,10 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             {"brightness"},
             {"brightness", "70"},
             {"brightness", "-10", "--transition", "0"},
+            {"gamma"},
+            {"gamma", "1.1"},
+            {"gamma", "x1.1", "--transition", "0"},
+            {"gamma", "/1.1"},
             {"filter"},
             {"filter", "off", "--transition", "2s"},
             {"filter", "toggle"},
@@ -266,15 +294,21 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             "100\n",
             "70\n",
             "60\n",
+            "1\n",
+            "1.1\n",
+            // 1.1 × 1.1 is 1.2100000000000002 in doubles: to 6 digits, 1.21.
+            "1.21\n",
+            "1.1\n",
             "on\n",
             "off\n",
             "on\n",
             "on\n",
-            "filter       on\ntemperature  3000 K\nbrightness   60 %\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":60}\n",
+            "filter       on\ntemperature  3000 K\nbrightness   60 %\ngamma        1.1\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":60,"
+            "\"gamma\":1.1}\n",
         })
     );
-    // -1 is mired's default duration.
+    // -1 is mired's default duration. /1.1 multiplies by 1 / 1.1.
     EXPECT_EQ(
         world.mired.changes,
         (std::vector<std::string>{
@@ -283,6 +317,9 @@ TEST(Ctl, EachCommandPrintsTheValueItLeaves) {
             "AdjustTemperature -500 -1",
             "ApplyBrightness 70 -1",
             "AdjustBrightness -10 0",
+            "ApplyGamma 1.1 -1",
+            "AdjustGamma 1.1 0",
+            "AdjustGamma 0.9090909090909091 -1",
             "ApplyIdentity true 2000",
             "ToggleIdentity -1",
             "ApplyIdentity false -1",
@@ -299,6 +336,8 @@ TEST(Ctl, ChangesMayStartMiredButReadsDont) {
             {"temperature", "3000"},
             {"brightness"},
             {"brightness", "+10"},
+            {"gamma"},
+            {"gamma", "/1.05"},
             {"filter"},
             {"filter", "toggle"},
             {"status"},
@@ -321,6 +360,8 @@ TEST(Ctl, ChangesMayStartMiredButReadsDont) {
             {"ApplyTemperature", true},
             {"Get", false},
             {"AdjustBrightness", true},
+            {"Get", false},
+            {"AdjustGamma", true},
             {"Get", false},
             {"ToggleIdentity", true},
             // One reading, so its values are from the same moment.
@@ -355,6 +396,61 @@ TEST(Ctl, ARefusalShowsOnlyMiredsMessage) {
     ASSERT_TRUE(failure.has_value());
     EXPECT_TRUE(failure->is<ctl::Refused>()) << std::format("{}", *failure);
     EXPECT_EQ(std::format("{}", *failure), "refused for the test");
+}
+
+auto read_gammas(
+    World& world,
+    std::vector<std::string>& outputs,
+    std::vector<err::Error>& failures
+) -> event::Task<> {
+    // Outside the range mired takes now, as a later mired might allow.
+    world.mired.level = 20;
+    co_await run_each(
+        {{"gamma"}, {"status", "--json"}},
+        world.daemon.bus(),
+        at_the_client(),
+        outputs
+    );
+    // `nan` and `inf` aren't numbers JSON can hold.
+    for (const double level :
+        {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
+    {
+        world.mired.level = level;
+        for (const auto& args :
+            std::initializer_list<Args>{
+                {"gamma"},
+                {"gamma", "x1.1"},
+                {"status"},
+                {"status", "--json"},
+            })
+        {
+            std::optional<err::Error> failure;
+            co_await run_failing(args, world.daemon.bus(), at_the_client(), failure);
+            if (failure) {
+                failures.push_back(std::move(*failure));
+            }
+        }
+    }
+}
+
+TEST(Ctl, PrintsAnyFiniteGammaMiredGivesAndFailsOnTheRest) {
+    World world;
+    std::vector<std::string> outputs;
+    std::vector<err::Error> failures;
+    const auto outcome = world.run(read_gammas(world, outputs, failures));
+    ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
+    EXPECT_EQ(
+        outputs,
+        (std::vector<std::string>{
+            "20\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":4000,\"brightness\":100,"
+            "\"gamma\":20}\n",
+        })
+    );
+    ASSERT_EQ(failures.size(), 8u);
+    for (const auto& failure : failures) {
+        EXPECT_TRUE(failure.is<ctl::GammaNotFinite>()) << std::format("{}", failure);
+    }
 }
 
 TEST(Ctl, FailsWhenItCantPrint) {
@@ -433,6 +529,7 @@ TEST(Check, RejectsATransitionWithoutAChange) {
         std::initializer_list<std::pair<Args, std::string_view>>{
             {{"temperature", "--transition", "2s"}, "temperature"},
             {{"brightness", "--transition", "2s"}, "brightness"},
+            {{"gamma", "--transition", "2s"}, "gamma"},
             {{"filter", "--transition", "2s"}, "filter"},
         })
     {
@@ -491,11 +588,17 @@ auto change_the_look(
     // Announced as the loop is about to wait.
     mired.kelvin = 3000;
     co_await until([&] { return lines.size() >= 3; });
-    // Three at once: one signal.
+    // Four at once: one signal.
     mired.kelvin = 5000;
     mired.percent = 60;
+    mired.level = 1.1 * 1.1;
     mired.off = true;
     co_await until([&] { return lines.size() >= 4; });
+    // 1.1 × 1.1 is 1.2100000000000002 in doubles, which printed as 1.21
+    // already: only the temperature changes.
+    mired.level = 1.21;
+    mired.kelvin = 4500;
+    co_await until([&] { return lines.size() >= 5; });
 }
 
 auto come_and_go(
@@ -525,7 +628,7 @@ auto come_and_go(
         }
     }
     // Its connection closed: mired is gone.
-    co_await until([&] { return lines.size() >= 5; });
+    co_await until([&] { return lines.size() >= 6; });
 }
 
 TEST(Watch, FollowsTheLookAsItChangesAndAsMiredComesAndGoes) {
@@ -550,12 +653,14 @@ TEST(Watch, FollowsTheLookAsItChangesAndAsMiredComesAndGoes) {
         lines,
         (std::vector<std::string>{
             "{\"running\":false,\"changed\":[\"running\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":4000,\"brightness\":100,"
-            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":100,"
+            "{\"running\":true,\"filter\":true,\"temperature\":4000,\"brightness\":100,\"gamma\":1,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\",\"gamma\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":100,\"gamma\":1,"
             "\"changed\":[\"temperature\"]}\n",
             "{\"running\":true,\"filter\":false,\"temperature\":5000,\"brightness\":60,"
-            "\"changed\":[\"filter\",\"temperature\",\"brightness\"]}\n",
+            "\"gamma\":1.21,\"changed\":[\"filter\",\"temperature\",\"brightness\",\"gamma\"]}\n",
+            "{\"running\":true,\"filter\":false,\"temperature\":4500,\"brightness\":60,"
+            "\"gamma\":1.21,\"changed\":[\"temperature\"]}\n",
             "{\"running\":false,\"changed\":[\"running\"]}\n",
         })
     );
@@ -622,12 +727,12 @@ TEST(Watch, PassesOverOwnersThatLeftBeforeItsReading) {
         lines,
         (std::vector<std::string>{
             "{\"running\":false,\"changed\":[\"running\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":4000,\"brightness\":100,"
-            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":4000,\"brightness\":100,\"gamma\":1,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\",\"gamma\"]}\n",
             "{\"running\":false,\"changed\":[\"running\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":100,"
-            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\"]}\n",
-            "{\"running\":true,\"filter\":true,\"temperature\":5000,\"brightness\":100,"
+            "{\"running\":true,\"filter\":true,\"temperature\":3000,\"brightness\":100,\"gamma\":1,"
+            "\"changed\":[\"running\",\"filter\",\"temperature\",\"brightness\",\"gamma\"]}\n",
+            "{\"running\":true,\"filter\":true,\"temperature\":5000,\"brightness\":100,\"gamma\":1,"
             "\"changed\":[\"temperature\"]}\n",
         })
     );
@@ -775,6 +880,29 @@ TEST(BrightnessChange, IsABrightnessOrASignedMove) {
     const auto dark = ctl::parse_brightness_change("4");
     ASSERT_FALSE(dark.has_value());
     EXPECT_TRUE(dark.error().is<color::BrightnessOutOfRange>()) << std::format("{}", dark.error());
+}
+
+TEST(GammaChange, IsAGammaOrAFactor) {
+    EXPECT_EQ(ctl::parse_gamma_change("1.5"), ctl::GammaChange(color::Gamma(1.5)));
+    EXPECT_EQ(ctl::parse_gamma_change("2"), ctl::GammaChange(color::Gamma(2)));
+    EXPECT_EQ(ctl::parse_gamma_change("x1.1"), ctl::GammaChange(ctl::Times{.factor = 1.1}));
+    EXPECT_EQ(ctl::parse_gamma_change("x0.5"), ctl::GammaChange(ctl::Times{.factor = 0.5}));
+    EXPECT_EQ(ctl::parse_gamma_change("/2"), ctl::GammaChange(ctl::Times{.factor = 0.5}));
+    // A factor is written as a gamma is, right after its `x` or `/`. `*`
+    // isn't taken for `x`: shells expand it.
+    for (const auto* text : {"x", "/", "x.5", "/1e1", "x 2", "1.1x", "*1.1", "+0.1", "+10%", ""}) {
+        const auto parsed = ctl::parse_gamma_change(text);
+        ASSERT_FALSE(parsed.has_value()) << text;
+        EXPECT_TRUE(parsed.error().is<ctl::ExpectedGammaChange>()) << text;
+    }
+    for (const auto* text : {"x0", "/0", "x-1"}) {
+        const auto parsed = ctl::parse_gamma_change(text);
+        ASSERT_FALSE(parsed.has_value()) << text;
+        EXPECT_TRUE(parsed.error().is<color::InvalidGammaFactor>()) << text;
+    }
+    const auto flat = ctl::parse_gamma_change("0.05");
+    ASSERT_FALSE(flat.has_value());
+    EXPECT_TRUE(flat.error().is<color::GammaOutOfRange>()) << std::format("{}", flat.error());
 }
 
 } // namespace

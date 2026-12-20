@@ -38,7 +38,10 @@
 // fields, not both, and its flags go before its command. With cli::exclusive
 // too, a command can't be given with the struct's own flags.
 //
-// Integers, strings, durations and enums are read without cli::parse_with.
+// Integers, doubles, strings, durations and enums are read without
+// cli::parse_with. A double is written as digits, optionally with a decimal
+// point and more digits, after a `-` if negative: `1.5`, not `.5` or
+// `1e1`.
 // A duration, a std::chrono::milliseconds, is written with its unit:
 // `500ms`, `1.5s`, or a bare `0`. An enum is written as one of its
 // enumerators' names.
@@ -157,6 +160,14 @@ ExpectedInteger {
     std::string min;
     std::string max;
 };
+
+struct [[=err::display("expected a number such as 1.5")]]
+ExpectedNumber {};
+
+// `text` as a number, as the parser reads a double: digits, optionally a
+// decimal point and more digits, after a `-` if negative. Fails with
+// ExpectedNumber if it isn't one, or doesn't fit in a double.
+auto parse_number(std::string_view text) -> err::Result<double>;
 
 struct [[=err::display("expected a duration such as 500ms, 1.5s or 0, up to {max_ms}ms")]]
 ExpectedDuration {
@@ -322,12 +333,12 @@ consteval auto is_variant(std::meta::info type) -> bool {
 // An alias to reflect: std's is a using-declaration, which `^^` can't take.
 using Milliseconds = std::chrono::milliseconds;
 
-// A type the parser reads by itself: an integer, a string, a duration or an
-// enum.
+// A type the parser reads by itself: an integer, a double, a string, a
+// duration or an enum.
 consteval auto is_builtin(std::meta::info type) -> bool {
     const auto real = std::meta::dealias(type);
     return real == std::meta::dealias(^^std::string) || real == std::meta::dealias(^^Milliseconds)
-           || (std::meta::is_integral_type(real) && real != ^^bool)
+           || real == ^^double || (std::meta::is_integral_type(real) && real != ^^bool)
            || std::meta::is_enum_type(real);
 }
 
@@ -585,8 +596,8 @@ consteval auto check_options() -> std::string {
             if (with.empty()) {
                 if (!is_builtin(value)) {
                     return name
-                           + " needs cli::parse_with: its value isn't an integer, a string, a "
-                             "duration or an enum";
+                           + " needs cli::parse_with: its value isn't an integer, a double, a "
+                             "string, a duration or an enum";
                 }
                 if (std::meta::is_enum_type(value)
                     && std::meta::enumerators_of(std::meta::dealias(value)).empty())
@@ -612,8 +623,8 @@ consteval auto check_options() -> std::string {
                 }
                 if (!is_builtin(std::meta::remove_cvref(arguments[1]))) {
                     return name
-                           + ": cli::parse_with's function must take an integer, a string, a "
-                             "duration or an enum";
+                           + ": cli::parse_with's function must take an integer, a double, a "
+                             "string, a duration or an enum";
                 }
             }
         } else {
@@ -655,6 +666,8 @@ auto parse_value(std::string_view text) -> err::Result<T> {
         return std::string(text);
     } else if constexpr (std::same_as<T, std::chrono::milliseconds>) {
         return parse_duration(text);
+    } else if constexpr (std::same_as<T, double>) {
+        return parse_number(text);
     } else if constexpr (std::is_enum_v<T>) {
         static constexpr auto enumerators =
             std::define_static_array(std::meta::enumerators_of(^^T));

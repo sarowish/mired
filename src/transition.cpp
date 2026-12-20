@@ -27,9 +27,15 @@ auto steps_between(const backend::Look& a, const backend::Look& b, const Steps& 
     const auto lightness = [](const color::Brightness& brightness) {
         return static_cast<double>(brightness.percent());
     };
+    const auto log_gamma = [](const color::Gamma& gamma) {
+        return std::log(gamma.value());
+    };
     return std::max(
-        std::abs(mired(first.temperature) - mired(second.temperature)) / steps.mired,
-        std::abs(lightness(first.brightness) - lightness(second.brightness)) / steps.lightness
+        {
+            std::abs(mired(first.temperature) - mired(second.temperature)) / steps.mired,
+            std::abs(lightness(first.brightness) - lightness(second.brightness)) / steps.lightness,
+            std::abs(log_gamma(first.gamma) - log_gamma(second.gamma)) / steps.log_gamma,
+        }
     );
 }
 
@@ -69,6 +75,7 @@ auto Transition::at(Clock::time_point now) const -> backend::Look {
         .identity = false,
         .temperature = color::mix(from_.temperature, to_.temperature, eased),
         .brightness = color::mix(from_.brightness, to_.brightness, eased),
+        .gamma = color::mix(from_.gamma, to_.gamma, eased),
     };
 }
 

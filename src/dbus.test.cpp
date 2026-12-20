@@ -224,6 +224,7 @@ public:
     std::uint32_t kelvin = 6500;
     bool off = true;
     std::string label = "desk";
+    double gain = 1.5;
 
     [[=dbus::property]]
     auto temperature() const -> std::uint32_t {
@@ -252,6 +253,23 @@ public:
     [[=dbus::property]]
     auto name() const -> std::string {
         return label;
+    }
+
+    [[=dbus::property]]
+    auto level() const -> double {
+        return gain;
+    }
+
+    auto set_level(double value) -> err::Result<void> {
+        gain = value;
+        return {};
+    }
+
+    [[=dbus::method,
+      =dbus::returns("level")]]
+    auto scale_level(double factor) -> double {
+        gain *= factor;
+        return gain;
     }
 
     [[=dbus::method,
@@ -302,12 +320,12 @@ class [[=dbus::interface("io.example.Bad")]]
 UnsupportedType {
 public:
     [[=dbus::property]]
-    auto ratio() const -> double;
+    auto ratio() const -> float;
 };
 
 static_assert(
     dbus::check_interface<UnsupportedType>()
-    == "ratio: a property must be bool, std::int32_t, std::uint32_t or std::string"
+    == "ratio: a property must be bool, std::int32_t, std::uint32_t, double or std::string"
 );
 
 class [[=dbus::interface("io.example.Bad")]]
@@ -442,7 +460,7 @@ auto after_the_loop_waits() -> event::Task<> {
 }
 
 auto get_each(test::BusDaemon& daemon, std::vector<test::Value>& values) -> event::Task<> {
-    for (const char* property : {"Temperature", "Identity", "Name"}) {
+    for (const char* property : {"Temperature", "Identity", "Name", "Level"}) {
         auto reply = co_await event::into_result(dbus::call(get_call(daemon, property)));
         if (!reply) {
             co_yield ex::with_error(std::move(reply).error());
@@ -462,7 +480,10 @@ TEST(Object, GetReadsEachPropertyFromItsGetter) {
     std::vector<test::Value> values;
     const auto outcome = world.run(get_each(world.daemon, values));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
-    EXPECT_EQ(values, (std::vector<test::Value>{std::uint32_t{4500}, false, std::string("desk")}));
+    EXPECT_EQ(
+        values,
+        (std::vector<test::Value>{std::uint32_t{4500}, false, std::string("desk"), 1.5})
+    );
 }
 
 auto set_temperature(
@@ -720,9 +741,11 @@ auto lamp_target() -> dbus::Target {
 auto call_each(
     test::BusDaemon& daemon,
     std::uint32_t& adjusted,
+    double& scaled,
     std::optional<err::Error>& refusal
 ) -> event::Task<> {
     adjusted = co_await dbus::call<^^Lamp::adjust_temperature>(daemon.bus(), lamp_target(), -500);
+    scaled = co_await dbus::call<^^Lamp::scale_level>(daemon.bus(), lamp_target(), 0.5);
     auto refused = co_await event::into_result(
         dbus::call<^^Lamp::adjust_temperature>(daemon.bus(), lamp_target(), 100'000)
     );
@@ -735,10 +758,12 @@ auto call_each(
 TEST(Client, CallsMethodsAsTheirDeclarationsSay) {
     LampWorld world;
     std::uint32_t adjusted = 0;
+    double scaled = 0;
     std::optional<err::Error> refusal;
-    const auto outcome = world.run(call_each(world.daemon, adjusted, refusal));
+    const auto outcome = world.run(call_each(world.daemon, adjusted, scaled, refusal));
     ASSERT_TRUE(outcome.has_value()) << std::format("{}", outcome.error());
     EXPECT_EQ(adjusted, 6000u);
+    EXPECT_EQ(scaled, 0.75);
     ASSERT_TRUE(refusal.has_value());
     const auto* failed = refusal->as<dbus::CallFailed>();
     ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
@@ -752,6 +777,7 @@ struct Read {
     std::uint32_t temperature = 0;
     bool identity = false;
     std::string name;
+    double level = 0;
 };
 
 auto get_and_set(
@@ -762,6 +788,8 @@ auto get_and_set(
     before.temperature = co_await dbus::get<^^Lamp::temperature>(daemon.bus(), lamp_target());
     before.identity = co_await dbus::get<^^Lamp::identity>(daemon.bus(), lamp_target());
     before.name = co_await dbus::get<^^Lamp::name>(daemon.bus(), lamp_target());
+    before.level = co_await dbus::get<^^Lamp::level>(daemon.bus(), lamp_target());
+    co_await dbus::set<^^Lamp::level>(daemon.bus(), lamp_target(), 0.25);
     co_await dbus::set<^^Lamp::temperature>(daemon.bus(), lamp_target(), 4000);
     auto refused = co_await event::into_result(
         dbus::set<^^Lamp::temperature>(daemon.bus(), lamp_target(), 500)
@@ -782,7 +810,9 @@ TEST(Client, GetsAndSetsPropertiesAsTheirDeclarationsSay) {
     EXPECT_EQ(before.temperature, 4500u);
     EXPECT_FALSE(before.identity);
     EXPECT_EQ(before.name, "desk");
+    EXPECT_EQ(before.level, 1.5);
     EXPECT_EQ(world.lamp.kelvin, 4000u);
+    EXPECT_EQ(world.lamp.gain, 0.25);
     ASSERT_TRUE(refusal.has_value());
     const auto* failed = refusal->as<dbus::CallFailed>();
     ASSERT_NE(failed, nullptr) << std::format("{}", *refusal);
@@ -855,6 +885,9 @@ public:
     virtual auto temperature() const -> std::uint32_t = 0;
 
     [[=dbus::property]]
+    virtual auto level() const -> double = 0;
+
+    [[=dbus::property]]
     virtual auto brightness() const -> std::uint32_t = 0;
 };
 
@@ -875,6 +908,9 @@ TEST(Client, GetAllReadsWhatTheObjectHasAndRequireSaysWhatItLacks) {
     const auto temperature = dbus::require<^^NewerLamp::temperature>(all->values);
     ASSERT_TRUE(temperature.has_value()) << std::format("{}", temperature.error());
     EXPECT_EQ(*temperature, 4500u);
+    const auto level = dbus::require<^^NewerLamp::level>(all->values);
+    ASSERT_TRUE(level.has_value()) << std::format("{}", level.error());
+    EXPECT_EQ(*level, 1.5);
     const auto brightness = dbus::require<^^NewerLamp::brightness>(all->values);
     ASSERT_FALSE(brightness.has_value());
     EXPECT_TRUE(brightness.error().is<dbus::MissingProperty>())

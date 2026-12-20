@@ -19,11 +19,12 @@ namespace transition = mired::transition;
 using namespace std::chrono_literals;
 using transition::Clock;
 
-auto look(std::uint32_t kelvin, std::uint32_t percent = 100) -> backend::Look {
+auto look(std::uint32_t kelvin, std::uint32_t percent = 100, double gamma = 1) -> backend::Look {
     return {
         .identity = false,
         .temperature = *color::Temperature::from_kelvin(kelvin),
         .brightness = *color::Brightness::from_percent(percent),
+        .gamma = *color::Gamma::from_value(gamma),
     };
 }
 
@@ -61,6 +62,16 @@ TEST(Transition, MixesBrightnessEasedAndInLightness) {
     // Halfway: 75.
     EXPECT_EQ(dimming.at(start + 500ms), look(6500, 75));
     EXPECT_EQ(dimming.at(start + 1000ms), look(6500, 50));
+}
+
+TEST(Transition, MixesGammaEasedAndInLogGamma) {
+    const auto start = Clock::now();
+    const transition::Transition lifting(look(6500), look(6500, 100, 4), start, 1000ms);
+    // 5/32 of the way from ln 1 to ln 4: 4^(5/32) = 1.241858.
+    EXPECT_NEAR(lifting.at(start + 250ms).gamma.value(), 1.241858, 1e-6);
+    // Halfway: 2.
+    EXPECT_NEAR(lifting.at(start + 500ms).gamma.value(), 2, 1e-12);
+    EXPECT_EQ(lifting.at(start + 1000ms), look(6500, 100, 4));
 }
 
 TEST(Transition, HoldsTheOutputsUntilItReachesIdentity) {
@@ -104,6 +115,17 @@ TEST(Transition, IsWorthSendingOnceTheBrightnessHasMovedAStep) {
     const auto worth = dimming.worth_sending(look(4000, 100), {.lightness = 10}, start);
     EXPECT_GE(worth, start + 278ms);
     EXPECT_LE(worth, start + 280ms);
+}
+
+TEST(Transition, IsWorthSendingOnceTheGammaHasMovedAStep) {
+    const auto start = Clock::now();
+    // Only the gamma moves: 0.5 of ln 4 = 1.3863 is 0.36067 of the way,
+    // which smoothstep reaches where t²(3 − 2t) = 0.36067: t = 0.40601,
+    // 406.0 ms in.
+    const transition::Transition lifting(look(4000), look(4000, 100, 4), start, 1000ms);
+    const auto worth = lifting.worth_sending(look(4000), {.log_gamma = 0.5}, start);
+    EXPECT_GE(worth, start + 406ms);
+    EXPECT_LE(worth, start + 407ms);
 }
 
 TEST(Transition, IsWorthSendingAtTheEndIfItNeverMovesAStep) {
@@ -384,25 +406,30 @@ TEST(Driver, MovesOfAtMostAStepHappenAtOnce) {
     EXPECT_GT(*moving, Clock::now() + 500ms);
 }
 
-TEST(Driver, ABrightnessChangeTakesItsTimeHoweverLittleTheColourMoves) {
-    World world;
-    world.driver.request(look(4000), 0ms);
-    // Less than a step in mired, but 50 in L*.
-    world.driver.request(look(4040, 50), 1000ms);
-    const auto moving = world.driver.ends();
-    ASSERT_TRUE(moving.has_value());
-    EXPECT_GT(*moving, Clock::now() + 500ms);
+TEST(Driver, ABrightnessOrGammaChangeTakesItsTimeHoweverLittleTheColourMoves) {
+    // Less than a step in mired, but 50 in L*, or ln 2 = 0.69 in ln γ,
+    // about 30 steps.
+    for (const auto& to : {look(4040, 50), look(4040, 100, 2)}) {
+        World world;
+        world.driver.request(look(4000), 0ms);
+        world.driver.request(to, 1000ms);
+        const auto moving = world.driver.ends();
+        ASSERT_TRUE(moving.has_value());
+        EXPECT_GT(*moving, Clock::now() + 500ms);
+    }
 }
 
-TEST(Driver, ADimLookFadesBackToIdentity) {
-    World world;
-    world.driver.request(look(6500, 50), 0ms);
-    // The display's own white, but dimmed: unlike from 6500 K at full
-    // brightness, there's a way to go.
-    world.driver.request(backend::Look{}, 1000ms);
-    const auto moving = world.driver.ends();
-    ASSERT_TRUE(moving.has_value());
-    EXPECT_GT(*moving, Clock::now() + 500ms);
+TEST(Driver, ADimOrLiftedLookFadesBackToIdentity) {
+    // The display's own white, but dimmed, or with lifted mid-tones:
+    // unlike from 6500 K at full brightness and gamma 1, there's a way to go.
+    for (const auto& from : {look(6500, 50), look(6500, 100, 2)}) {
+        World world;
+        world.driver.request(from, 0ms);
+        world.driver.request(backend::Look{}, 1000ms);
+        const auto moving = world.driver.ends();
+        ASSERT_TRUE(moving.has_value());
+        EXPECT_GT(*moving, Clock::now() + 500ms);
+    }
 }
 
 TEST(Driver, GivesTheOutputsBackAtOnceFromTheDisplaysOwnWhite) {

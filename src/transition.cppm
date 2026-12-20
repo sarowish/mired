@@ -40,6 +40,9 @@ struct Steps {
     // In L*: about half the smallest colour difference people see (a
     // ΔE*ab of about 2.3), and brightness's own resolution.
     double lightness = 1;
+    // In ln γ: 1 L* on the grey that gamma moves most, whatever the gamma,
+    // since its L* changes by at most 116/e per unit of ln γ.
+    double log_gamma = std::numbers::e / 116;
 };
 
 struct [[=err::display(
@@ -85,9 +88,9 @@ public:
 
     // The frame for `now`: from the end on, the target itself; before
     // that, a look between the two, eased, with the temperature mixed in
-    // mired and the brightness in L*, and identity counting as the default
-    // look. Only the end can be identity, so leaving or reaching identity
-    // holds the outputs until then.
+    // mired, the brightness in L* and the gamma in ln γ, and identity
+    // counting as the default look. Only the end can be identity, so
+    // leaving or reaching identity holds the outputs until then.
     auto at(Clock::time_point now) const -> backend::Look;
 
     // When the next frame is worth sending, `shown` being the last one sent:

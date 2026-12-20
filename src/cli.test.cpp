@@ -199,6 +199,59 @@ auto wait_for(std::string_view value) -> err::Result<std::optional<std::chrono::
     return parsed->options.wait;
 }
 
+struct Scaling {
+    [[=cli::help("Scale by this")]]
+    std::optional<double> ratio;
+};
+
+auto ratio_of(std::string_view value) -> err::Result<std::optional<double>> {
+    const std::array<std::string_view, 2> args{"--ratio", value};
+    auto parsed = cli::parse<Scaling>("mired", args);
+    if (!parsed) {
+        return std::unexpected(cause(std::move(parsed).error()));
+    }
+    return parsed->options.ratio;
+}
+
+TEST(Parse, NumbersAreDigitsWithAnOptionalPoint) {
+    const std::array<std::pair<std::string_view, double>, 4> cases{{
+        {"1.5", 1.5},
+        {"2", 2},
+        {"-0.25", -0.25},
+        {"007.10", 7.1},
+    }};
+    for (const auto& [text, expected] : cases) {
+        const auto parsed = ratio_of(text);
+        ASSERT_TRUE(parsed.has_value()) << text << ": " << std::format("{}", parsed.error());
+        EXPECT_EQ(*parsed, std::optional(expected)) << text;
+    }
+    // Only plain decimals: no exponents, names, or digits missing on either
+    // side of a point; a sign only as an integer takes it; and nothing past
+    // what a double holds.
+    const auto too_large = std::string(400, '9');
+    for (const std::string_view text : std::initializer_list<std::string_view>{".5",
+             "1.",
+             "1e1",
+             "+1",
+             "nan",
+             "inf",
+             "1.2.3",
+             "",
+             "-",
+             "1,5",
+             "0x1p3",
+             "--1",
+             std::string_view(too_large)})
+    {
+        const auto parsed = ratio_of(text);
+        ASSERT_FALSE(parsed.has_value()) << text;
+        const auto* invalid = parsed.error().as<cli::InvalidValue>();
+        ASSERT_NE(invalid, nullptr) << text << ": " << std::format("{}", parsed.error());
+        ASSERT_TRUE(invalid->source.has_value()) << text;
+        EXPECT_TRUE(invalid->source->is<cli::ExpectedNumber>()) << text;
+    }
+}
+
 TEST(Parse, DurationsTakeMillisecondsOrSeconds) {
     using std::chrono::milliseconds;
     const std::array<std::pair<std::string_view, milliseconds>, 8> cases{{
@@ -350,8 +403,8 @@ static_assert(cli::check_options<BuiltIn>() == "version is a built-in flag");
 static_assert(cli::check_options<WrongType>() == "count must be a bool or a std::optional");
 static_assert(
     cli::check_options<NeedsParseWith>()
-    == "temperature needs cli::parse_with: its value isn't an integer, a string, a duration or "
-       "an enum"
+    == "temperature needs cli::parse_with: its value isn't an integer, a double, a string, a "
+       "duration or an enum"
 );
 static_assert(
     cli::check_options<ParseWithWrongResult>()
@@ -359,8 +412,8 @@ static_assert(
 );
 static_assert(
     cli::check_options<ParseWithWrongArgument>()
-    == "temperature: cli::parse_with's function must take an integer, a string, a duration or "
-       "an enum"
+    == "temperature: cli::parse_with's function must take an integer, a double, a string, a "
+       "duration or an enum"
 );
 static_assert(
     cli::check_options<SwitchWithValueName>() == "verbose is a switch, so it takes no value"

@@ -1,4 +1,4 @@
-// Colour temperatures and brightness to gamma ramps.
+// From colour temperature, brightness and gamma to the ramps an output takes.
 //
 // chromaticity() gives the colour of a temperature: a black body's (the
 // Planckian locus) up to 4000 K, CIE daylight's (the daylight locus) from
@@ -6,7 +6,8 @@
 // CIE 224:2017 builds its reference illuminants. white_point() expresses it
 // relative to the display's white, which is 6500 K, so 6500 K changes
 // nothing. luminance() turns a brightness into a share of that white's
-// light, and ramp() turns both into gamma ramps for DisplayModel.
+// light, and ramp() turns the white point, the brightness and a gamma into
+// an output's ramps for DisplayModel.
 export module mired.color;
 
 import std;
@@ -28,6 +29,18 @@ BrightnessOutOfRange {
     std::uint32_t max_percent;
 };
 
+struct [[=err::display("gamma {gamma} is outside {min_value} to {max_value}")]]
+GammaOutOfRange {
+    double gamma;
+    double min_value;
+    double max_value;
+};
+
+struct [[=err::display("{factor} isn't a gamma factor: it takes a finite number above 0")]]
+InvalidGammaFactor {
+    double factor;
+};
+
 } // namespace mired::color
 
 namespace mired::color {
@@ -40,6 +53,11 @@ namespace mired::color {
 
 // The same, for a Brightness.
 [[noreturn]] inline auto brightness_out_of_range() -> void {
+    std::abort();
+}
+
+// The same, for a Gamma.
+[[noreturn]] inline auto gamma_out_of_range() -> void {
     std::abort();
 }
 
@@ -106,8 +124,8 @@ private:
 // colour temperature's white, on the CIE 1976 L* scale: equal steps look
 // equally large anywhere on it. 100 leaves colours unchanged. The lowest,
 // 5, keeps 0.55% of the light: at 6500 K, white stays about five times as
-// light as a typical IPS panel's black (1000:1), so the screen can't go
-// dark by mistake.
+// light as a typical IPS panel's black (1000:1), so brightness alone can't
+// turn the screen dark by mistake.
 class Brightness {
 public:
     static constexpr std::uint32_t min_percent = 5;
@@ -153,6 +171,64 @@ private:
     constexpr Brightness(Unchecked, std::uint32_t percent) : percent_(percent) {}
 
     std::uint32_t percent_;
+};
+
+// How light the mid-tones are: each channel's input level x, from 0 for
+// black to 1 for white, becomes x^(1/gamma) before the white point and the
+// brightness scale it, so black, white and white's colour stay as they are.
+// Above 1 lightens the mid-tones, below 1 darkens them, and 1 leaves them
+// unchanged.
+class Gamma {
+public:
+    static constexpr double min_value = 0.1;
+    static constexpr double max_value = 10;
+
+    // For gammas known at compile time: `Gamma(1.5)`.
+    consteval explicit Gamma(double value) : value_(value) {
+        // Negated, so NaN, for which every comparison is false, fails too.
+        if (!(min_value <= value && value <= max_value)) {
+            gamma_out_of_range();
+        }
+    }
+
+    static auto from_value(double value) -> err::Result<Gamma> {
+        if (!(min_value <= value && value <= max_value)) {
+            return err::fail(
+                GammaOutOfRange{
+                    .gamma = value,
+                    .min_value = min_value,
+                    .max_value = max_value,
+                }
+            );
+        }
+        return Gamma(Unchecked{}, value);
+    }
+
+    // `value` if it's supported, or else the end of the range it's past.
+    static auto clamped(double value) -> Gamma pre(!std::isnan(value));
+
+    // This gamma times `factor`, as far as the supported range allows, even
+    // when the product is past what a double holds.
+    // Fails with InvalidGammaFactor unless `factor` is finite and above 0.
+    auto scaled(double factor) const -> err::Result<Gamma> {
+        if (!std::isfinite(factor) || factor <= 0) {
+            return err::fail(InvalidGammaFactor{.factor = factor});
+        }
+        return clamped(value_ * factor);
+    }
+
+    constexpr auto value() const -> double {
+        return value_;
+    }
+
+    constexpr auto operator==(const Gamma&) const -> bool = default;
+
+private:
+    struct Unchecked {};
+
+    constexpr Gamma(Unchecked, double value) : value_(value) {}
+
+    double value_;
 };
 
 // CIE 1931 chromaticity coordinates.
@@ -393,15 +469,21 @@ constexpr auto luminance(Brightness brightness) -> double {
 // It moves evenly in L*, the scale brightness is on.
 auto mix(Brightness from, Brightness to, double t) -> Brightness pre(0 <= t && t <= 1);
 
+// The gamma `t` of the way from `from` to `to`. It moves evenly in ln γ,
+// where an equal step changes the mid-tones about equally anywhere in the
+// range.
+auto mix(Gamma from, Gamma to, double t) -> Gamma pre(0 <= t && t <= 1);
+
 class Ramp;
 
 // The ramp that shows `white`, dimmed to `brightness`, as the display's
-// white on an output with `size` entries per channel. Each channel is a
-// straight line through the encoded white point: DisplayModel's power law
-// makes scaling linear light by `white` and luminance(brightness) the same
-// as scaling encoded values by their product ^ (1 / gamma). A single entry
-// is the encoded white point itself.
-auto ramp(Rgb white, Brightness brightness, std::size_t size) -> Ramp pre(size >= 1);
+// white on an output with `size` entries per channel, its mid-tones set by
+// `gamma`. Each channel follows x^(1/gamma) from 0 to the encoded white
+// point, x being the entry's input level from 0 to 1: DisplayModel's power
+// law makes scaling linear light by `white` and luminance(brightness) the
+// same as scaling encoded values by their product ^ (1 / DisplayModel::gamma).
+// A single entry is the encoded white point itself.
+auto ramp(Rgb white, Brightness brightness, Gamma gamma, std::size_t size) -> Ramp pre(size >= 1);
 
 // Gamma ramps for one output: `size` 16-bit entries per channel, red then
 // green then blue, as wlr-gamma-control-unstable-v1 takes them.
@@ -425,7 +507,7 @@ public:
     }
 
 private:
-    friend auto ramp(Rgb white, Brightness brightness, std::size_t size) -> Ramp;
+    friend auto ramp(Rgb white, Brightness brightness, Gamma gamma, std::size_t size) -> Ramp;
 
     explicit Ramp(std::size_t size) : values_(3 * size), size_(size) {}
 

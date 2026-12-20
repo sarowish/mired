@@ -28,14 +28,20 @@ const backend::Look identity{};
 const backend::Look neutral{.identity = false};
 const backend::Look warm{.identity = false, .temperature = color::Temperature(3400)};
 // Brightness 50 is L* 50, a relative luminance of (66 / 116)³ = 0.184187; its
-// encoded top is 0.184187 ^ (1 / 2.2) × 65535 = 30373.83, and with four
-// entries the line runs through its thirds.
-const backend::Look dim{.identity = false, .brightness = color::Brightness(50)};
-const std::vector<std::uint16_t> dim_line{0, 10'125, 20'249, 30'374};
-const backend::Look dim_warm{
+// encoded top is 0.184187 ^ (1 / 2.2) × 65535 = 30373.83. With four entries
+// and gamma 2, the curve runs through the top times the square roots of
+// 1/3 and 2/3: 17536.34 and 24800.13.
+const backend::Look dim_lifted{
+    .identity = false,
+    .brightness = color::Brightness(50),
+    .gamma = color::Gamma(2),
+};
+const std::vector<std::uint16_t> dim_lifted_curve{0, 17'536, 24'800, 30'374};
+const backend::Look warm_dim_lifted{
     .identity = false,
     .temperature = color::Temperature(3400),
     .brightness = color::Brightness(50),
+    .gamma = color::Gamma(2),
 };
 
 auto make_loop() -> event::Loop {
@@ -134,7 +140,7 @@ auto apply_twice_then_settle(backend::WlrGammaControl& gamma) -> event::Task<> {
     co_await gamma.ready();
     // Both before the gamma sizes arrive.
     gamma.apply(warm);
-    gamma.apply(dim);
+    gamma.apply(dim_lifted);
     co_await gamma.settled();
 }
 
@@ -145,9 +151,9 @@ TEST(WlrGammaControl, AnOutputGetsTheLatestLookOnceItsSizeArrives) {
 
     const auto& uploads = world.compositor.uploads();
     ASSERT_EQ(uploads.size(), 1u);
-    EXPECT_EQ(uploads[0].red, dim_line);
-    EXPECT_EQ(uploads[0].green, dim_line);
-    EXPECT_EQ(uploads[0].blue, dim_line);
+    EXPECT_EQ(uploads[0].red, dim_lifted_curve);
+    EXPECT_EQ(uploads[0].green, dim_lifted_curve);
+    EXPECT_EQ(uploads[0].blue, dim_lifted_curve);
 }
 
 auto hotplug(
@@ -245,11 +251,11 @@ TEST(WlrGammaControl, ALostOutputWaitsUntilAskedToReacquireIt) {
     EXPECT_EQ(uploads[3].blue, straight);
 }
 
-// Applies `dim_warm` twice: the first time the sizes are still on their way,
+// Applies `warm_dim_lifted` twice: the first time the sizes are still on their way,
 // so the second is the one whose ramps the outputs share.
 auto apply_once_sized(backend::WlrGammaControl& gamma) -> event::Task<> {
-    co_await apply_and_settle(gamma, dim_warm);
-    gamma.apply(dim_warm);
+    co_await apply_and_settle(gamma, warm_dim_lifted);
+    gamma.apply(warm_dim_lifted);
     co_await gamma.settled();
 }
 
@@ -265,8 +271,9 @@ TEST(WlrGammaControl, EachOutputGetsARampOfItsOwnSize) {
     ASSERT_EQ(uploads.size(), 6u);
     for (const auto& upload : uploads | std::views::drop(3)) {
         const auto size = upload.output == "HDMI-A-1" ? 8u : 4u;
+        const auto& look = warm_dim_lifted;
         const auto expected =
-            color::ramp(color::white_point(dim_warm.temperature), dim_warm.brightness, size);
+            color::ramp(color::white_point(look.temperature), look.brightness, look.gamma, size);
         EXPECT_TRUE(std::ranges::equal(upload.red, expected.red())) << upload.output;
         EXPECT_TRUE(std::ranges::equal(upload.green, expected.green())) << upload.output;
         EXPECT_TRUE(std::ranges::equal(upload.blue, expected.blue())) << upload.output;

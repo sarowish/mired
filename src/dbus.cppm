@@ -122,7 +122,7 @@ struct UnrefMessage {
 using Message = std::unique_ptr<sd_bus_message, UnrefMessage>;
 
 // A value of one of the types properties can have.
-using Value = std::variant<bool, std::int32_t, std::uint32_t, std::string>;
+using Value = std::variant<bool, std::int32_t, std::uint32_t, double, std::string>;
 
 // Properties by D-Bus name, as GetAll and PropertiesChanged give them.
 using Properties = std::map<std::string, Value, std::less<>>;
@@ -473,6 +473,9 @@ consteval auto type_code(std::meta::info type) -> char {
     if (real == std::meta::dealias(^^Uint32)) {
         return 'u';
     }
+    if (real == ^^double) {
+        return 'd';
+    }
     if (real == std::meta::dealias(^^std::string)) {
         return 's';
     }
@@ -665,7 +668,8 @@ consteval auto check_interface(std::meta::info type) -> std::string {
             }
             if (type_code(value) == 0) {
                 return function_name
-                       + ": a property must be bool, std::int32_t, std::uint32_t or std::string";
+                       + ": a property must be bool, std::int32_t, std::uint32_t, double or "
+                         "std::string";
             }
             if (const auto setter = setter_of(type, function); setter != std::meta::info{}) {
                 const auto parameters = std::meta::parameters_of(setter);
@@ -684,8 +688,8 @@ consteval auto check_interface(std::meta::info type) -> std::string {
             for (const auto parameter : std::meta::parameters_of(function)) {
                 if (type_code(std::meta::type_of(parameter)) == 0) {
                     return function_name
-                           + ": a method's parameters must be bool, std::int32_t, std::uint32_t "
-                             "or std::string";
+                           + ": a method's parameters must be bool, std::int32_t, std::uint32_t, "
+                             "double or std::string";
                 }
                 if (!std::meta::has_identifier(parameter)) {
                     return function_name + ": name every parameter; D-Bus shows the names";

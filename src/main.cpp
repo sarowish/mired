@@ -39,7 +39,7 @@ namespace wayland = mired::wayland;
 
 constexpr std::string_view program = "mired";
 
-struct [[=cli::about("Adjusts the colour temperature and brightness of Wayland outputs.")]]
+struct [[=cli::about("Adjusts the colour temperature, brightness and gamma of Wayland outputs.")]]
 Options {
     [[=cli::short_name('t'),
       =cli::help("Start at this colour temperature, 1000 to 25000 K"),
@@ -52,6 +52,12 @@ Options {
       =cli::value_name("percent"),
       =cli::parse_with(&color::Brightness::from_percent)]]
     std::optional<color::Brightness> brightness;
+
+    [[=cli::short_name('g'),
+      =cli::help("Start at this gamma, 0.1 to 10: above 1 lightens the mid-tones"),
+      =cli::value_name("gamma"),
+      =cli::parse_with(&color::Gamma::from_value)]]
+    std::optional<color::Gamma> gamma;
 
     // The default in the help is daemon::default_transition.
     [[=cli::help(
@@ -126,6 +132,7 @@ auto run(const Options& options) -> int {
             {
                 .temperature = options.temperature,
                 .brightness = options.brightness,
+                .gamma = options.gamma,
                 .transition = options.transition.value_or(daemon::default_transition),
             },
             {.wayland = *connection, .connect_bus = dbus::Bus::user, .ready = ready},

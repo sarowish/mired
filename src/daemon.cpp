@@ -108,6 +108,28 @@ public:
         });
     }
 
+    auto gamma() const -> double override {
+        return look_.gamma.value();
+    }
+
+    auto set_gamma(double value) -> err::Result<void> override {
+        return apply_gamma(value, -1);
+    }
+
+    auto apply_gamma(double value, std::int32_t duration_ms) -> err::Result<void> override {
+        return color::Gamma::from_value(value).and_then([&](color::Gamma gamma) {
+            return turn_on(&backend::Look::gamma, gamma, duration_ms);
+        });
+    }
+
+    auto adjust_gamma(double factor, std::int32_t duration_ms) -> err::Result<double> override {
+        return look_.gamma.scaled(factor).and_then([&](color::Gamma gamma) {
+            return turn_on(&backend::Look::gamma, gamma, duration_ms).transform([&] {
+                return gamma.value();
+            });
+        });
+    }
+
 private:
     auto duration_of(std::int32_t milliseconds) const -> err::Result<std::chrono::milliseconds> {
         if (milliseconds == -1) {
@@ -150,6 +172,7 @@ private:
                 {{"identity", look.identity},
                     {"kelvin", look.temperature.kelvin()},
                     {"brightness", look.brightness.percent()},
+                    {"gamma", look.gamma.value()},
                     {"transition_ms", duration->count()}},
                 "changed the look"
             );
@@ -285,7 +308,7 @@ auto compositor_left(const err::Error& error) -> bool {
 }
 
 auto starting_look(const Settings& settings) -> backend::Look {
-    if (!settings.temperature && !settings.brightness) {
+    if (!settings.temperature && !settings.brightness && !settings.gamma) {
         return {};
     }
     const backend::Look defaults;
@@ -293,6 +316,7 @@ auto starting_look(const Settings& settings) -> backend::Look {
         .identity = false,
         .temperature = settings.temperature.value_or(defaults.temperature),
         .brightness = settings.brightness.value_or(defaults.brightness),
+        .gamma = settings.gamma.value_or(defaults.gamma),
     };
 }
 
@@ -311,6 +335,7 @@ auto serve(
         log::info(
             {{"kelvin", look.temperature.kelvin()},
                 {"brightness", look.brightness.percent()},
+                {"gamma", look.gamma.value()},
                 {"transition_ms", settings.transition.count()}},
             "moving to the starting look"
         );

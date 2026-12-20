@@ -114,7 +114,7 @@ auto WlrGammaControl::apply(const Look& look) -> void {
             return *found;
         }
         return ramps.emplace_back(
-            color::ramp(color::white_point(look_.temperature), look_.brightness, size)
+            color::ramp(color::white_point(look_.temperature), look_.brightness, look_.gamma, size)
         );
     };
     for (const auto& output : outputs_) {
@@ -188,7 +188,7 @@ auto WlrGammaControl::Output::Events::gamma_size(std::uint32_t size) -> void {
     const auto& look = output->backend->look_;
     output->backend->upload(
         *output,
-        color::ramp(color::white_point(look.temperature), look.brightness, size)
+        color::ramp(color::white_point(look.temperature), look.brightness, look.gamma, size)
     );
 }
 

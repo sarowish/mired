@@ -9,9 +9,11 @@ namespace color = mired::color;
 namespace {
 
 using color::Brightness;
+using color::Gamma;
 using color::Temperature;
 
 constexpr Brightness full(Brightness::max_percent);
+constexpr Gamma unchanged(1);
 
 auto distance(color::Xy a, color::Xy b) -> double {
     return std::hypot(a.x - b.x, a.y - b.y);
@@ -45,6 +47,45 @@ TEST(Brightness, FromPercentAcceptsOnlyTheSupportedRange) {
         const auto* error = result.error().as<color::BrightnessOutOfRange>();
         ASSERT_NE(error, nullptr);
         EXPECT_EQ(error->percent, percent);
+    }
+}
+
+TEST(Gamma, FromValueAcceptsOnlyTheSupportedRange) {
+    EXPECT_EQ(Gamma::from_value(0.1).value().value(), 0.1);
+    EXPECT_EQ(Gamma::from_value(10).value().value(), 10.0);
+    for (const double value : {0.099'999,
+             10.000'01,
+             std::numeric_limits<double>::quiet_NaN(),
+             std::numeric_limits<double>::infinity()})
+    {
+        const auto result = Gamma::from_value(value);
+        ASSERT_FALSE(result.has_value()) << value;
+        const auto* error = result.error().as<color::GammaOutOfRange>();
+        ASSERT_NE(error, nullptr) << value;
+        EXPECT_TRUE(error->gamma == value || (std::isnan(error->gamma) && std::isnan(value)));
+    }
+}
+
+TEST(Gamma, ScaledMultipliesAsFarAsTheRangeAllows) {
+    EXPECT_EQ(Gamma(2).scaled(1.5).value(), Gamma(3));
+    EXPECT_EQ(Gamma(2).scaled(100).value(), Gamma(10));
+    EXPECT_EQ(Gamma(2).scaled(0.001).value(), Gamma(0.1));
+    // Products past what a double holds: infinity, and below the smallest
+    // gamma however it rounds.
+    EXPECT_EQ(Gamma(10).scaled(1e308).value(), Gamma(10));
+    EXPECT_EQ(Gamma(0.1).scaled(1e-320).value(), Gamma(0.1));
+}
+
+TEST(Gamma, ScaledTakesOnlyFiniteFactorsAboveZero) {
+    for (const double factor : {0.0,
+             -1.0,
+             std::numeric_limits<double>::quiet_NaN(),
+             std::numeric_limits<double>::infinity(),
+             -std::numeric_limits<double>::infinity()})
+    {
+        const auto result = Gamma(2).scaled(factor);
+        ASSERT_FALSE(result.has_value()) << factor;
+        EXPECT_TRUE(result.error().is<color::InvalidGammaFactor>()) << factor;
     }
 }
 
@@ -149,35 +190,63 @@ TEST(Mix, MovesEvenlyInLightness) {
     EXPECT_EQ(color::mix(Brightness(5), full, 1), full);
 }
 
+TEST(Mix, MovesEvenlyInLogGamma) {
+    // Halfway from 1 to 4 in ln γ is 2; a quarter of the way from 0.1 to
+    // 10 is 10^-0.5.
+    EXPECT_DOUBLE_EQ(color::mix(unchanged, Gamma(4), 0.5).value(), 2);
+    EXPECT_DOUBLE_EQ(color::mix(Gamma(0.1), Gamma(10), 0.25).value(), std::sqrt(0.1));
+}
+
+TEST(Mix, KeepsGammasExactlyAtTheEndsAndInRange) {
+    // exp(ln 3) is 3.0000000000000004, and exp(ln 5) is 4.999999999999999.
+    EXPECT_EQ(color::mix(Gamma(3), Gamma(3), 0.5), Gamma(3));
+    EXPECT_EQ(color::mix(Gamma(3), Gamma(5), 0), Gamma(3));
+    EXPECT_EQ(color::mix(Gamma(3), Gamma(5), 1), Gamma(5));
+    // Too little of the way to move ln 10, whose exp is 10.000000000000002.
+    EXPECT_EQ(color::mix(Gamma(10), unchanged, 1e-18), Gamma(10));
+}
+
 TEST(Ramp, BrightnessScalesTheWhitePointsLight) {
     // Brightness 50 keeps 0.18419 of the light: red's top is
     // 0.18419 ^ (1 / 2.2) × 65535 = 30373.83, green's (0.5 × 0.18419) ^
     // (1 / 2.2) × 65535 = 22165.00, and blue's 16174.69.
-    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, Brightness(50), 2);
+    const auto ramp =
+        color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, Brightness(50), unchanged, 2);
     EXPECT_TRUE(std::ranges::equal(ramp.red(), std::array<std::uint16_t, 2>{0, 30'374}));
     EXPECT_TRUE(std::ranges::equal(ramp.green(), std::array<std::uint16_t, 2>{0, 22'165}));
     EXPECT_TRUE(std::ranges::equal(ramp.blue(), std::array<std::uint16_t, 2>{0, 16'175}));
 }
 
-TEST(Ramp, ChannelsAreLinesThroughTheEncodedWhitePoint) {
+TEST(Ramp, AtGamma1ChannelsAreLinesThroughTheEncodedWhitePoint) {
     // 0.5 ^ (1 / 2.2) × 65535 = 47823.51 and 0.25 ^ (1 / 2.2) × 65535 =
     // 34898.73; the middle entries are half of those, and 32767.5 rounds up.
-    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, 3);
+    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, unchanged, 3);
     EXPECT_EQ(ramp.size(), 3u);
     EXPECT_TRUE(std::ranges::equal(ramp.red(), std::array<std::uint16_t, 3>{0, 32'768, 65'535}));
     EXPECT_TRUE(std::ranges::equal(ramp.green(), std::array<std::uint16_t, 3>{0, 23'912, 47'824}));
     EXPECT_TRUE(std::ranges::equal(ramp.blue(), std::array<std::uint16_t, 3>{0, 17'449, 34'899}));
 }
 
+TEST(Ramp, GammaRaisesTheInputBeforeTheWhitePointScalesIt) {
+    // At brightness 50 the tops are 30373.83, 22165.00 and 16174.69 (as
+    // above); gamma 2 takes the middle entry's input, 0.5, to its square
+    // root, 0.70711: 21477.54, 15673.02 and 11437.23.
+    const auto ramp =
+        color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, Brightness(50), Gamma(2), 3);
+    EXPECT_TRUE(std::ranges::equal(ramp.red(), std::array<std::uint16_t, 3>{0, 21'478, 30'374}));
+    EXPECT_TRUE(std::ranges::equal(ramp.green(), std::array<std::uint16_t, 3>{0, 15'673, 22'165}));
+    EXPECT_TRUE(std::ranges::equal(ramp.blue(), std::array<std::uint16_t, 3>{0, 11'437, 16'175}));
+}
+
 TEST(Ramp, BytesAreRedThenGreenThenBlue) {
-    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, 3);
+    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, unchanged, 3);
     const std::array<std::uint16_t, 9>
         expected{0, 32'768, 65'535, 0, 23'912, 47'824, 0, 17'449, 34'899};
     EXPECT_TRUE(std::ranges::equal(ramp.bytes(), std::as_bytes(std::span(expected))));
 }
 
 TEST(Ramp, SingleEntryIsTheEncodedWhitePoint) {
-    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, 1);
+    const auto ramp = color::ramp({.red = 1, .green = 0.5, .blue = 0.25}, full, unchanged, 1);
     EXPECT_TRUE(std::ranges::equal(ramp.red(), std::array<std::uint16_t, 1>{65'535}));
     EXPECT_TRUE(std::ranges::equal(ramp.green(), std::array<std::uint16_t, 1>{47'824}));
     EXPECT_TRUE(std::ranges::equal(ramp.blue(), std::array<std::uint16_t, 1>{34'899}));

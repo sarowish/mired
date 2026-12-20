@@ -21,11 +21,12 @@ inline constexpr std::chrono::milliseconds default_transition{1000};
 
 // What mired is started with.
 struct Settings {
-    // The starting look. With either, mired starts with the filter on,
-    // the other at its default; with neither, the outputs keep the
+    // The starting look. With any of them, mired starts with the filter
+    // on, the others at their defaults; with none, the outputs keep the
     // compositor's own gamma.
     std::optional<color::Temperature> temperature = {};
     std::optional<color::Brightness> brightness = {};
+    std::optional<color::Gamma> gamma = {};
     // How long changes take, the starting look's included, unless a client
     // says otherwise; 0 for at once.
     std::chrono::milliseconds transition = default_transition;

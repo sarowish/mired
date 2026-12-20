@@ -26,6 +26,7 @@ struct Look {
     bool identity = true;
     color::Temperature temperature = color::Temperature(color::Temperature::identity_kelvin);
     color::Brightness brightness = color::Brightness(color::Brightness::max_percent);
+    color::Gamma gamma = color::Gamma(1);
 
     auto operator==(const Look&) const -> bool = default;
 };

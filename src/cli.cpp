@@ -299,4 +299,27 @@ auto parse_duration(std::string_view text) -> err::Result<std::chrono::milliseco
     return std::chrono::milliseconds(total);
 }
 
+auto parse_number(std::string_view text) -> err::Result<double> {
+    const auto is_digits = [](std::string_view part) {
+        return !part.empty()
+               && std::ranges::all_of(part, [](char c) { return '0' <= c && c <= '9'; });
+    };
+    // from_chars would also take `.5`, `1.`, `inf` and `nan`.
+    const auto magnitude = text.starts_with('-') ? text.substr(1) : text;
+    const auto point = magnitude.find('.');
+    const bool well_formed =
+        point == std::string_view::npos
+            ? is_digits(magnitude)
+            : is_digits(magnitude.substr(0, point)) && is_digits(magnitude.substr(point + 1));
+    if (!well_formed) {
+        return err::fail(ExpectedNumber{});
+    }
+    double value = 0;
+    const auto end = text.data() + text.size();
+    if (std::from_chars(text.data(), end, value, std::chars_format::fixed).ec != std::errc{}) {
+        return err::fail(ExpectedNumber{});
+    }
+    return value;
+}
+
 } // namespace mired::cli

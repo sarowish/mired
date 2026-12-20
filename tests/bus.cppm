@@ -24,7 +24,7 @@ import mired.event;
 export namespace mired::test {
 
 // A value of one of the basic types D-Bus objects use.
-using Value = std::variant<bool, std::int32_t, std::uint32_t, std::string>;
+using Value = std::variant<bool, std::int32_t, std::uint32_t, double, std::string>;
 
 // Reads a variant holding a Value; empty if it holds another type.
 auto read_variant(sd_bus_message* message) -> std::optional<Value>;

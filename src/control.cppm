@@ -105,6 +105,31 @@ public:
         std::int32_t delta,
         std::int32_t duration_ms
     ) -> err::Result<std::uint32_t> = 0;
+
+    // The requested gamma, from 0.1 to 10, kept while Identity is on: each
+    // channel's input level x, from 0 to 1, becomes x^(1/gamma), so above 1
+    // lightens the mid-tones, below 1 darkens them, and black and white
+    // stay. Reads the target, not what a transition shows on the way.
+    [[=dbus::property]]
+    virtual auto gamma() const -> double = 0;
+
+    // As ApplyGamma over the default duration.
+    virtual auto set_gamma(double value) -> err::Result<void> = 0;
+
+    // Sets the gamma and turns Identity off, over `duration_ms` as for
+    // ApplyTemperature. Fails with color::GammaOutOfRange or
+    // transition::InvalidDuration, changing nothing.
+    [[=dbus::method]]
+    virtual auto apply_gamma(double value, std::int32_t duration_ms) -> err::Result<void> = 0;
+
+    // Multiplies the requested gamma by `factor`, as far as 0.1 to 10
+    // allows, turns Identity off, and returns the new gamma. The duration is
+    // as for ApplyTemperature. Fails with color::InvalidGammaFactor unless
+    // `factor` is finite and above 0, or with transition::InvalidDuration,
+    // changing nothing.
+    [[=dbus::method,
+      =dbus::returns("gamma")]]
+    virtual auto adjust_gamma(double factor, std::int32_t duration_ms) -> err::Result<double> = 0;
 };
 
 } // namespace mired::control

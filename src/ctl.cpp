@@ -1,6 +1,7 @@
 module mired.ctl;
 
 import std;
+import mired.cli;
 import mired.color;
 import mired.control;
 import mired.dbus;
@@ -28,6 +29,23 @@ auto filter_text(bool identity) -> std::string_view {
     return identity ? "off" : "on";
 }
 
+// A gamma as ctl prints it: to 6 significant digits, so a product such as
+// 1.1 × 1.1 prints as 1.21.
+auto gamma_text(double gamma) -> std::string {
+    return std::format("{:.6g}", gamma);
+}
+
+// `gamma`, as mired gave it, if ctl can print it: any finite number, even
+// outside the range mired takes now, as a later mired might. Fails with
+// GammaNotFinite for NaN or an infinity, which would print as `nan` or `inf`,
+// neither of them JSON.
+auto printable(double gamma) -> err::Result<double> {
+    if (!std::isfinite(gamma)) {
+        return err::fail(GammaNotFinite{.gamma = gamma});
+    }
+    return gamma;
+}
+
 // Whether `error` is the bus saying nothing owns the name called, as
 // dbus-broker and dbus-daemon answer calls without auto-start.
 auto is_unowned(const err::Error& error) -> bool {
@@ -35,18 +53,29 @@ auto is_unowned(const err::Error& error) -> bool {
     return failed != nullptr && failed->error == "org.freedesktop.DBus.Error.NameHasNoOwner";
 }
 
-// The look as `watch` and `status --json` print it. Only `running` is known
-// while mired isn't running.
+// The look as `watch` and `status --json` print it, the gamma already as
+// gamma_text() writes it, so two looks that print the same are the same.
+// Only `running` is known while mired isn't running.
 struct Look {
     bool running = false;
     std::optional<bool> filter = {};
     std::optional<std::uint32_t> temperature = {};
     std::optional<std::uint32_t> brightness = {};
+    std::optional<std::string> gamma = {};
 
     auto operator==(const Look&) const -> bool = default;
 
-    // Takes in what `values` say; others stay as they were.
-    auto update(const dbus::Properties& values) -> void {
+    // Takes in what `values` say; others stay as they were. Fails with
+    // GammaNotFinite, taking in nothing, if they give a gamma ctl can't print.
+    auto update(const dbus::Properties& values) -> err::Result<void> {
+        // First, so a failure takes in nothing.
+        if (const auto value = dbus::value_of<^^Interface::gamma>(values)) {
+            auto checked = printable(*value);
+            if (!checked) {
+                return std::unexpected(std::move(checked).error());
+            }
+            gamma = gamma_text(*checked);
+        }
         if (const auto identity = dbus::value_of<^^Interface::identity>(values)) {
             filter = !*identity;
         }
@@ -56,6 +85,7 @@ struct Look {
         if (const auto percent = dbus::value_of<^^Interface::brightness>(values)) {
             brightness = *percent;
         }
+        return {};
     }
 };
 
@@ -79,6 +109,9 @@ auto changes(
     if (after.brightness && (!before || before->brightness != after.brightness)) {
         changed.push_back("brightness");
     }
+    if (after.gamma && (!before || before->gamma != after.gamma)) {
+        changed.push_back("gamma");
+    }
     return changed;
 }
 
@@ -93,6 +126,9 @@ auto json(const Look& look, const std::vector<std::string_view>* changed) -> std
     }
     if (look.brightness) {
         line += std::format(",\"brightness\":{}", *look.brightness);
+    }
+    if (look.gamma) {
+        line += std::format(",\"gamma\":{}", *look.gamma);
     }
     if (changed != nullptr) {
         line += ",\"changed\":[";
@@ -207,6 +243,51 @@ auto perform(
 }
 
 auto perform(
+    const Gamma& command,
+    dbus::Bus& bus,
+    const dbus::Target& target
+) -> event::Task<std::string> {
+    if (!command.value) {
+        auto value = co_await event::into_result(dbus::get<^^Interface::gamma>(bus, target));
+        if (!value) {
+            co_yield ex::with_error(std::move(value).error());
+        }
+        auto gamma = printable(*value);
+        if (!gamma) {
+            co_yield ex::with_error(std::move(gamma).error());
+        }
+        co_return std::format("{}\n", gamma_text(*gamma));
+    }
+    const auto duration = duration_ms(command.transition);
+    if (const auto* to = std::get_if<color::Gamma>(&*command.value)) {
+        auto applied = co_await event::into_result(
+            dbus::call<^^Interface::apply_gamma>(bus, target, to->value(), duration)
+        );
+        if (!applied) {
+            co_yield ex::with_error(std::move(applied).error());
+        }
+        co_return std::format("{}\n", gamma_text(to->value()));
+    }
+    // The gamma it ends at, which the range may have stopped short.
+    auto moved = co_await event::into_result(
+        dbus::call<^^Interface::adjust_gamma>(
+            bus,
+            target,
+            std::get<Times>(*command.value).factor,
+            duration
+        )
+    );
+    if (!moved) {
+        co_yield ex::with_error(std::move(moved).error());
+    }
+    auto gamma = printable(*moved);
+    if (!gamma) {
+        co_yield ex::with_error(std::move(gamma).error());
+    }
+    co_return std::format("{}\n", gamma_text(*gamma));
+}
+
+auto perform(
     const Filter& command,
     dbus::Bus& bus,
     const dbus::Target& target
@@ -254,7 +335,9 @@ auto perform(
         Look look;
         if (*snapshot) {
             look.running = true;
-            look.update((*snapshot)->values);
+            if (auto updated = look.update((*snapshot)->values); !updated) {
+                co_yield ex::with_error(std::move(updated).error());
+            }
         }
         co_return json(look, nullptr);
     }
@@ -274,11 +357,16 @@ auto perform(
     if (!percent) {
         co_yield ex::with_error(std::move(percent).error());
     }
+    auto gamma = dbus::require<^^Interface::gamma>(values).and_then(&printable);
+    if (!gamma) {
+        co_yield ex::with_error(std::move(gamma).error());
+    }
     co_return std::format(
-        "filter       {}\ntemperature  {} K\nbrightness   {} %\n",
+        "filter       {}\ntemperature  {} K\nbrightness   {} %\ngamma        {}\n",
         filter_text(*identity),
         *kelvin,
-        *percent
+        *percent,
+        gamma_text(*gamma)
     );
 }
 
@@ -334,22 +422,25 @@ auto perform(
         shown = look;
         return print(json(look, &changed));
     };
-    const auto take = [&](std::optional<dbus::Snapshot> snapshot) {
+    const auto take = [&](std::optional<dbus::Snapshot> snapshot) -> err::Result<void> {
         look = Look{};
         owner.reset();
         if (snapshot) {
             look.running = true;
-            look.update(snapshot->values);
             owner = std::move(snapshot->sender);
             read_at = snapshot->serial;
+            return look.update(snapshot->values);
         }
+        return {};
     };
 
     auto first = co_await event::into_result(read_all(bus, target));
     if (!first) {
         co_yield ex::with_error(std::move(first).error());
     }
-    take(std::move(*first));
+    if (auto taken = take(std::move(*first)); !taken) {
+        co_yield ex::with_error(std::move(taken).error());
+    }
     // Shows the first reading, then what each signal changed, if anything.
     while (true) {
         if (auto printed = show(); !printed) {
@@ -370,14 +461,16 @@ auto perform(
             if (change->old_owner != owner.value_or("")) {
                 continue;
             }
-            if (change->new_owner.empty()) {
-                take(std::nullopt);
-            } else {
-                auto reading = co_await event::into_result(read_all(bus, target));
-                if (!reading) {
-                    co_yield ex::with_error(std::move(reading).error());
+            std::optional<dbus::Snapshot> reading;
+            if (!change->new_owner.empty()) {
+                auto read = co_await event::into_result(read_all(bus, target));
+                if (!read) {
+                    co_yield ex::with_error(std::move(read).error());
                 }
-                take(std::move(*reading));
+                reading = std::move(*read);
+            }
+            if (auto taken = take(std::move(reading)); !taken) {
+                co_yield ex::with_error(std::move(taken).error());
             }
         } else {
             auto changed = dbus::read_changes<Interface>(*signal);
@@ -388,7 +481,9 @@ auto perform(
             if (!owner || changed->sender != *owner || changed->serial <= read_at) {
                 continue;
             }
-            look.update(changed->values);
+            if (auto updated = look.update(changed->values); !updated) {
+                co_yield ex::with_error(std::move(updated).error());
+            }
         }
     }
 }
@@ -400,6 +495,10 @@ auto is_change(const Temperature& command) -> bool {
 }
 
 auto is_change(const Brightness& command) -> bool {
+    return command.value.has_value();
+}
+
+auto is_change(const Gamma& command) -> bool {
     return command.value.has_value();
 }
 
@@ -536,6 +635,30 @@ auto parse_brightness_change(std::string text) -> err::Result<BrightnessChange> 
     );
 }
 
+auto parse_gamma_change(std::string text) -> err::Result<GammaChange> {
+    const auto expected = [] {
+        return err::fail(ExpectedGammaChange{});
+    };
+    const std::string_view given = text;
+    const bool multiplies = given.starts_with('x');
+    const bool divides = given.starts_with('/');
+    const auto number = cli::parse_number(multiplies || divides ? given.substr(1) : given);
+    if (!number) {
+        return expected();
+    }
+    if (multiplies || divides) {
+        if (*number <= 0) {
+            return err::fail(color::InvalidGammaFactor{.factor = *number});
+        }
+        return Times{.factor = multiplies ? *number : 1 / *number};
+    }
+    auto gamma = color::Gamma::from_value(*number);
+    if (!gamma) {
+        return std::unexpected(std::move(gamma).error());
+    }
+    return *gamma;
+}
+
 auto check(const Ctl& ctl) -> err::Result<void> {
     if (const auto* temperature = std::get_if<Temperature>(&ctl.command);
         temperature != nullptr && temperature->transition && !temperature->value)
@@ -554,6 +677,16 @@ auto check(const Ctl& ctl) -> err::Result<void> {
             TransitionWithoutChange{
                 .command = "brightness",
                 .change = "changing the brightness",
+            }
+        );
+    }
+    if (const auto* gamma = std::get_if<Gamma>(&ctl.command);
+        gamma != nullptr && gamma->transition && !gamma->value)
+    {
+        return err::fail(
+            TransitionWithoutChange{
+                .command = "gamma",
+                .change = "changing the gamma",
             }
         );
     }

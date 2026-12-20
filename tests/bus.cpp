@@ -279,6 +279,13 @@ auto read_variant(sd_bus_message* message) -> std::optional<Value> {
         }
         break;
     }
+    case 'd': {
+        double number = 0;
+        if (sd_bus_message_read_basic(message, 'd', &number) > 0) {
+            value = number;
+        }
+        break;
+    }
     case 's': {
         const char* text = nullptr;
         if (sd_bus_message_read_basic(message, 's', &text) > 0) {
@@ -305,6 +312,8 @@ auto append_variant(sd_bus_message* message, const Value& value) -> int {
                 return sd_bus_message_append(message, "v", "i", held);
             } else if constexpr (std::same_as<Held, std::uint32_t>) {
                 return sd_bus_message_append(message, "v", "u", held);
+            } else if constexpr (std::same_as<Held, double>) {
+                return sd_bus_message_append(message, "v", "d", held);
             } else {
                 return sd_bus_message_append(message, "v", "s", held.c_str());
             }
